@@ -6,7 +6,7 @@
 
 /**
  * @file
- * @brief shtc3 driver
+ * @brief ina260 driver
  */
 
 #pragma once
@@ -18,7 +18,7 @@ extern "C" {
 #include "driver/i2c_master.h"
 
 // INA260 I2C address
-#define SHTC3_I2C_ADDR          ((uint8_t)0x40) // I2C address of SHTC3 sensor
+#define INA260_I2C_ADDR          ((uint8_t)0x40) // I2C address of INA260 sensor
 
 
 // INA260 register addresses
