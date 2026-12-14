@@ -1234,6 +1234,47 @@ static const ov64a40_reginfo_t ov64a40_mode_1920x1080_regs[] = {
     {OV64A40_REG_END, 0x00}
 };
 
+static const ov64a40_reginfo_t ov64a40_mode_1920x1080_window_regs[] = {
+    {0x0305, 0x98 }, {0x0306, 0x04 },
+	{0x0307, 0x01 }, {0x4837, 0x1a },
+	{0x4888, 0x10 }, {0x4860, 0x00 },
+	{0x4850, 0x43 }, {0x480C, 0x92 },
+	{0x5001, 0x21 },
+
+    /* Full-array readout; center the native-resolution output window digitally. */
+	{OV64A40_REG_TIMING_CTRL0, OV64A40_HI(784)},
+    {OV64A40_REG_TIMING_CTRL1, OV64A40_LO(784)},
+    {OV64A40_REG_TIMING_CTRL2, OV64A40_HI(1312)},
+    {OV64A40_REG_TIMING_CTRL3, OV64A40_LO(1312)},
+    {OV64A40_REG_TIMING_CTRL4, OV64A40_HI(1928 + 784 - 1)},
+    {OV64A40_REG_TIMING_CTRL5, OV64A40_LO(1928 + 784 - 1)},
+    {OV64A40_REG_TIMING_CTRL6, OV64A40_HI(1088 + 1312- 1)},
+    {OV64A40_REG_TIMING_CTRL7, OV64A40_LO(1088 + 1312- 1)},
+
+	/* ISP windowing offsets */
+    {OV64A40_REG_TIMING_CTRL10, OV64A40_HI(9)},
+    {OV64A40_REG_TIMING_CTRL11, OV64A40_LO(9)},
+    {OV64A40_REG_TIMING_CTRL12, OV64A40_HI(8)},
+    {OV64A40_REG_TIMING_CTRL13, OV64A40_LO(8)},
+
+    /* Output size */
+    {OV64A40_REG_TIMING_CTRL8, OV64A40_HI(1920)},                /* 0x07 */
+    {OV64A40_REG_TIMING_CTRL9, OV64A40_LO(1920)},                /* 0x80 */
+    {OV64A40_REG_TIMING_CTRLA, OV64A40_HI(1080)},                /* 0x04 */
+    {OV64A40_REG_TIMING_CTRLB, OV64A40_LO(1080)},                /* 0x38 */
+    
+    {OV64A40_REG_TIMING_CTRLC, OV64A40_HI(880)},   /* HTS/PPL */
+    {OV64A40_REG_TIMING_CTRLD, OV64A40_LO(880)},
+	{OV64A40_REG_TIMING_CTRLE, OV64A40_HI(1397)},  /* VTS */
+    {OV64A40_REG_TIMING_CTRLF, OV64A40_LO(1397)},
+
+    /* No subsampling */
+	{OV64A40_REG_TIMING_CTRL14, OV64A40_SKIPPING_CONFIG(1, 1)},
+	{OV64A40_REG_TIMING_CTRL15, OV64A40_SKIPPING_CONFIG(1, 1)},
+
+    {OV64A40_REG_END, 0x00}
+};
+
 #ifdef __cplusplus
 }
 #endif
