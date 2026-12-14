@@ -84,6 +84,9 @@ esp_err_t shtc3_get_id(i2c_master_dev_handle_t dev_handle, uint8_t *id)
     shtc3_sleep(dev_handle);
     return ret;
 }
+uint8_t data = 0;
+shtc3_get_th(handle_i2c, 0x98, &data);
+print(data);
 
 esp_err_t shtc3_get_th(i2c_master_dev_handle_t dev_handle, shtc3_register_rw_t reg, float *data1, float *data2)
 {
