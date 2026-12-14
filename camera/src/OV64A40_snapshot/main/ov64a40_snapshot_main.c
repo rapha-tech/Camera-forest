@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <inttypes.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
@@ -134,6 +135,7 @@
 
 #define CAM_DEV_PATH        ESP_VIDEO_MIPI_CSI_DEVICE_NAME
 #define BUFFER_COUNT        2
+#define FRAME_WAIT_MS       2000
 
 static const char *TAG = "ov64a40_snapshot";
 
@@ -373,6 +375,7 @@ static uint32_t frame_luma(const uint8_t *rgb565, uint32_t w, uint32_t h)
 
 void app_main(void)
 {
+    bool capture_succeeded = false;
     ESP_LOGI(TAG, "OV64A40 snapshot");
 
 #if IMAGE_OUT_SD
@@ -387,6 +390,13 @@ void app_main(void)
 
     int fd = open(CAM_DEV_PATH, O_RDONLY);
     if (fd < 0) { ESP_LOGE(TAG, "open %s failed", CAM_DEV_PATH); return; }
+    struct timeval dqbuf_timeout = { .tv_sec = FRAME_WAIT_MS / 1000 };
+    if (ioctl(fd, VIDIOC_S_DQBUF_TIMEOUT, &dqbuf_timeout) != 0) {
+        ESP_LOGE(TAG, "setting frame wait timeout failed: errno=%d", errno);
+        close(fd);
+        esp_video_deinit();
+        return;
+    }
 
     /*
      * Flip the sensor, to check that the Bayer phase reported to the ISP
@@ -464,12 +474,15 @@ void app_main(void)
         ESP_ERROR_CHECK(esp_cache_msync(buffer[i], b.length,
                                         ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED));
 #endif
-        ioctl(fd, VIDIOC_QBUF, &b);
+        if (ioctl(fd, VIDIOC_QBUF, &b) != 0) {
+            ESP_LOGE(TAG, "queueing capture buffer %d failed: errno=%d", i, errno);
+            goto done;
+        }
     }
 
 #if TEST_PATTERN
     {
-        struct v4l2_ext_control c = { .id = V4L2_CID_TEST_PATTERN, .value = 1 };
+        struct v4l2_ext_control c = { .id = V4L2_CID_TEST_PATTERN, .value = 1};
         struct v4l2_ext_controls cs = { .ctrl_class = V4L2_CTRL_CLASS_IMAGE_PROC, .count = 1, .controls = &c };
         if (ioctl(fd, VIDIOC_S_EXT_CTRLS, &cs) != 0) {
             ESP_LOGW(TAG, "test pattern not accepted - capturing the live scene instead");
@@ -477,9 +490,22 @@ void app_main(void)
             ESP_LOGW(TAG, "SENSOR TEST PATTERN ON - expect colour bars, not a photo");
         }
     }
+#else
+    {
+        struct v4l2_ext_control c = { .id = V4L2_CID_TEST_PATTERN, .value = 0 };
+        struct v4l2_ext_controls cs = { .ctrl_class = V4L2_CTRL_CLASS_IMAGE_PROC, .count = 1, .controls = &c };
+        if (ioctl(fd, VIDIOC_S_EXT_CTRLS, &cs) != 0) {
+            ESP_LOGW(TAG, "test pattern not accepted - capturing the live scene instead");
+        } else {
+            ESP_LOGW(TAG, "SENSOR TEST PATTERN OFF");
+        }
+    }
 #endif
 
-    ioctl(fd, VIDIOC_STREAMON, &type);
+    if (ioctl(fd, VIDIOC_STREAMON, &type) != 0) {
+        ESP_LOGE(TAG, "starting camera stream failed: errno=%d", errno);
+        goto done;
+    }
 
     struct v4l2_buffer buf;
 
@@ -525,11 +551,17 @@ void app_main(void)
     uint32_t luma_prev = UINT32_MAX;
     int exp_prev = -2, gain_prev = -2;   /* -1 is "no such control", so start outside it */
     uint32_t luma_first = 0, luma_last = 0;
+    uint32_t frames_seen = 0;
     bool first = true;
     do {
         buf = (struct v4l2_buffer){ .type = type, .memory = V4L2_MEMORY_MMAP };
-        if (ioctl(fd, VIDIOC_DQBUF, &buf) != 0) { ESP_LOGE(TAG, "DQBUF failed"); goto done; }
+        if (ioctl(fd, VIDIOC_DQBUF, &buf) != 0) {
+            ESP_LOGE(TAG, "DQBUF failed or timed out after %" PRIu32 " frame(s): errno=%d",
+                     frames_seen, errno);
+            goto done;
+        }
 
+        frames_seen++;
         uint32_t luma = frame_luma(buffer[buf.index], w, h);
         luma_last = luma;
         if (first) { luma_first = luma; first = false; }
@@ -540,7 +572,8 @@ void app_main(void)
          */
         int exp = ctrl_get(fd, V4L2_CID_EXPOSURE);
         int gidx = ctrl_get(fd, V4L2_CID_GAIN);
-        if (luma_prev == UINT32_MAX || luma > luma_prev + 1 || luma + 1 < luma_prev
+        if (frames_seen == 1 || frames_seen % 30 == 0
+                || luma > luma_prev + 1 || luma + 1 < luma_prev
                 || exp != exp_prev || gidx != gain_prev) {
             ESP_LOGI(TAG, "   %6" PRIu32 " | %4" PRIu32 " | %4d | %d",
                      esp_log_timestamp() - t_start, luma, exp, gidx);
@@ -550,7 +583,10 @@ void app_main(void)
         }
 
         if (esp_log_timestamp() < t_end) {
-            ioctl(fd, VIDIOC_QBUF, &buf);            /* discard, keep streaming */
+            if (ioctl(fd, VIDIOC_QBUF, &buf) != 0) {
+                ESP_LOGE(TAG, "requeueing frame buffer %u failed: errno=%d", buf.index, errno);
+                goto done;
+            }
         }
     } while (esp_log_timestamp() < t_end);
 
@@ -585,13 +621,22 @@ void app_main(void)
     {
         const uint8_t *frame = stage_frame(fd, &buf, w, h, buffer);
 #if IMAGE_OUT_SERIAL
-        serial_send_jpeg("ov64a40" FLIP_SUFFIX, frame, w, h);
+        esp_err_t send_ret = serial_send_jpeg("ov64a40" FLIP_SUFFIX, frame, w, h);
+        if (send_ret != ESP_OK) {
+            ESP_LOGE(TAG, "serial image transfer failed: %s", esp_err_to_name(send_ret));
+            goto done;
+        }
 #endif
 #if IMAGE_OUT_SD
-        save_bmp565(OUT_PATH, frame, w, h);
+        esp_err_t save_ret = save_bmp565(OUT_PATH, frame, w, h);
+        if (save_ret != ESP_OK) {
+            ESP_LOGE(TAG, "saving BMP failed: %s", esp_err_to_name(save_ret));
+            goto done;
+        }
 #else
         (void)frame;
 #endif
+        capture_succeeded = true;
     }
 
 done:
@@ -601,8 +646,14 @@ done:
 #if IMAGE_OUT_SD
     esp_vfs_fat_sdcard_unmount(SD_MOUNT_POINT, s_card);
     if (s_pwr_handle) { sd_pwr_ctrl_del_on_chip_ldo(s_pwr_handle); }
-    ESP_LOGI(TAG, "==== done — remove the SD card and open ov64a40.bmp on your PC ====");
-#else
-    ESP_LOGI(TAG, "==== done — frame sent over serial, no card needed ====");
 #endif
+    if (capture_succeeded) {
+#if IMAGE_OUT_SD
+        ESP_LOGI(TAG, "==== done — remove the SD card and open ov64a40.bmp on your PC ====");
+#else
+        ESP_LOGI(TAG, "==== done — frame sent over serial, no card needed ====");
+#endif
+    } else {
+        ESP_LOGW(TAG, "==== capture ended without a saved or transmitted frame ====");
+    }
 }

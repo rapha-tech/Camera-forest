@@ -61,6 +61,10 @@ void task_rx(void *pvParameters)
 			int8_t rssi, snr;
 			GetPacketStatus(&rssi, &snr);
 			ESP_LOGI(pcTaskGetName(NULL), "rssi=%d[dBm] snr=%d[dB]", rssi, snr);
+
+			if (LoRaSend(buf, rxLen, SX126x_TXMODE_SYNC) == false) {
+			ESP_LOGE(pcTaskGetName(NULL),"LoRaSend fail");
+		}
 		}
 		vTaskDelay(1); // Avoid WatchDog alerts
 	} // end while
