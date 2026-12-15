@@ -78,7 +78,7 @@
  * happened, so if the luma column is still climbing when the window closes,
  * raise this rather than guessing.
  */
-#define AIM_SECONDS         1
+#define AIM_SECONDS         0
 
 /*
  * Where captured frames go.
@@ -121,7 +121,7 @@
  * optics/exposure/ISP tuning; noisy bars mean the fault is upstream of the ISP
  * (link rate, lane count, data type, sensor mode).
  */
-#define TEST_PATTERN        0
+#define TEST_PATTERN        1
 
 /*
  * POISON_BUFFERS: fill each capture buffer with a known byte before streaming

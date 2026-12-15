@@ -31,8 +31,6 @@
 #define OV64A40_PIXEL_RATE         300000000 // from linux driver
 #define OV64A40_1920_HTS           3520
 #define OV64A40_1920_TLINE_NS      11733
-#define OV64A40_WINDOW_HTS         16288 /* PPL 4072, sensor's internal x4 line length */
-#define OV64A40_WINDOW_TLINE_NS    54293
 /* 2-lane link freq 456 MHz -> 912 Mbps per lane */
 #define OV64A40_MIPI_CSI_LINE_RATE 912000000
 
@@ -105,7 +103,7 @@ static const esp_cam_sensor_format_t imx219_format_info[] = {
         .height = 1080,
         .regs = ov64a40_mode_1920x1080_window_regs,
         .regs_size = ARRAY_SIZE(ov64a40_mode_1920x1080_window_regs),
-        .fps = 60,
+        .fps = 1,
         .isp_info = &ov64a40_isp_info[OV64A40_FMT_1920x1080_WINDOW],
         .mipi_info = {
             .mipi_clk = OV64A40_MIPI_CSI_LINE_RATE,
@@ -373,12 +371,23 @@ static esp_err_t imx219_apply_orientation(esp_cam_sensor_device_t *dev)
     if (para == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    esp_err_t ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_21,
-                                         2, 1, para->hmirror ? 0 : 1);
-    if (ret == ESP_OK) {
-        ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_20,
-                                   2, 1, para->vflip);
-    }
+
+#if BINNING
+    esp_err_t ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_20, 1, 1, 1);
+    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set vertical binning failed");
+    ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_21, 4, 1, 1);
+    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set horizontal binning failed");
+    ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_21, 0, 1, 1);
+    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set horizontal data speed failed");
+#else
+    esp_err_t ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_20, 1, 1, 0);
+    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set vertical binning failed");
+    ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_21, 4, 1, 0);
+    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set horizontal binning failed");
+    ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_21, 0, 1, 0);
+    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set horizontal data speed failed");
+#endif
+
     if (ret != ESP_OK) {
         return ret;
     }
