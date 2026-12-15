@@ -5,6 +5,7 @@
  */
 
 #include <stdint.h>
+#include <stddef.h>
 #include "esp_log.h"
 #include "esp_err.h"
 #include "ina260.h"
@@ -24,12 +25,12 @@ i2c_master_dev_handle_t ina260_device_create(
 )
 {
     // Vérification du bus I2C
-    if (bus_handle == nullptr || dev_addr > 0x7F || dev_speed == 0) {
-    return nullptr;
+    if (bus_handle == NULL || dev_addr > 0x7F || dev_speed == 0) {
+    return NULL;
 }
 
     // Déclaration du handle
-    i2c_master_dev_handle_t dev_handle = nullptr;
+    i2c_master_dev_handle_t dev_handle = NULL;
 
     // Configuration du périphérique
     i2c_device_config_t dev_cfg = {};
@@ -49,7 +50,7 @@ i2c_master_dev_handle_t ina260_device_create(
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to add INA260 device: %s",
                  esp_err_to_name(ret));
-        return nullptr;
+        return NULL;
     }
 
     return dev_handle;
@@ -60,7 +61,7 @@ esp_err_t ina260_device_delete(
 )
 {
     // Vérification du handle
-    if (dev_handle == nullptr) {
+    if (dev_handle == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -85,7 +86,7 @@ esp_err_t ina260_get_id(
 )
 {
     // Vérification des paramètres
-    if (dev_handle == nullptr || manufacturer_id == nullptr || die_id == nullptr) {
+    if (dev_handle == NULL || manufacturer_id == NULL || die_id == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -121,7 +122,7 @@ esp_err_t ina260_read_register(
     uint16_t *data)
 {
     // Vérification des paramètres
-    if (dev_handle == nullptr || data == nullptr) {
+    if (dev_handle == NULL || data == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -160,7 +161,7 @@ esp_err_t ina260_get_current(
     uint16_t raw_data;
 
     // Vérification des paramètres
-    if (dev_handle == nullptr || current == nullptr) {
+    if (dev_handle == NULL || current == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -192,7 +193,7 @@ esp_err_t ina260_get_power(
     uint16_t raw_data;
 
     // Vérification des paramètres
-    if (dev_handle == nullptr || power == nullptr) {
+    if (dev_handle == NULL || power == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -222,7 +223,7 @@ esp_err_t ina260_get_bus_voltage(
     uint16_t raw_data;
 
     // Vérification des paramètres
-    if (dev_handle == nullptr || voltage == nullptr) {
+    if (dev_handle == NULL || voltage == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
 
