@@ -77,7 +77,7 @@
  * converge before keeping one. The AE trace below shows whether exposure has
  * settled; AWB also needs those frames to update its channel gains.
  */
-#define AIM_SECONDS         5
+#define AIM_SECONDS         1
 
 /*
  * Where captured frames go.
@@ -117,6 +117,7 @@
  * TEST_PATTERN: enable the sensor's Type1 pattern, which travels through the
  * MIPI -> CSI -> ISP path. It is a transport diagnostic, not a natural scene.
  */
+#define WINDOW_NUM          6
 #define TEST_PATTERN        0
 
 /*
@@ -488,7 +489,7 @@ void app_main(void)
     }
 #else
     {
-        struct v4l2_ext_control c = { .id = V4L2_CID_TEST_PATTERN, .value = 0 };
+        struct v4l2_ext_control c = { .id = V4L2_CID_TEST_PATTERN, .value = 2 + WINDOW_NUM };
         struct v4l2_ext_controls cs = { .ctrl_class = V4L2_CTRL_CLASS_IMAGE_PROC, .count = 1, .controls = &c };
         if (ioctl(fd, VIDIOC_S_EXT_CTRLS, &cs) != 0) {
             ESP_LOGW(TAG, "test pattern not accepted - capturing the live scene instead");

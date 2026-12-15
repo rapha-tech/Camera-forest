@@ -45,7 +45,7 @@ static const char *TAG = "ov64a40";
 /* ------------------------------------------------------------------ */
 enum {
     OV64A40_FMT_1920x1080 = 0,
-    OV64A40_FMT_1920x1080_WINDOW = 1
+    OV64A40_FMT_1152x992_WINDOW = 1
 };
 
 #define OV64A40_FORMAT_COUNT 2
@@ -63,7 +63,7 @@ static const esp_cam_sensor_isp_info_t ov64a40_isp_info[] = {
             .bayer_type = ESP_CAM_SENSOR_BAYER_BGGR,
         }
     },
-    [OV64A40_FMT_1920x1080_WINDOW] = {
+    [OV64A40_FMT_1152x992_WINDOW] = {
         .isp_v1_info = {
             .version = SENSOR_ISP_INFO_VERSION_DEFAULT,
             .pclk = OV64A40_PIXEL_RATE,
@@ -96,17 +96,17 @@ static const esp_cam_sensor_format_t imx219_format_info[] = {
         },
         .reserved = NULL,
     },
-    [OV64A40_FMT_1920x1080_WINDOW] = {
-        .name = "MIPI_2lane_24Minput_1920x1080_top_left_window",
+    [OV64A40_FMT_1152x992_WINDOW] = {
+        .name = "MIPI_2lane_24Minput_1152x992_top_left_window",
         .format = ESP_CAM_SENSOR_PIXFORMAT_RAW10,
         .port = ESP_CAM_SENSOR_MIPI_CSI,
         .xclk = IMX219_XCLK_FREQ_HZ,
-        .width = 1920,
-        .height = 1080,
-        .regs = ov64a40_mode_1920x1080_window_regs,
-        .regs_size = ARRAY_SIZE(ov64a40_mode_1920x1080_window_regs),
-        .fps = 2,
-        .isp_info = &ov64a40_isp_info[OV64A40_FMT_1920x1080_WINDOW],
+        .width = WINDOW_WIDTH,
+        .height = WINDOW_HEIGHT,
+        .regs = ov64a40_mode_1156x992_window_regs,
+        .regs_size = ARRAY_SIZE(ov64a40_mode_1156x992_window_regs),
+        .fps = 30,
+        .isp_info = &ov64a40_isp_info[OV64A40_FMT_1152x992_WINDOW],
         .mipi_info = {
             .mipi_clk = OV64A40_WINDOW_MIPI_LINE_RATE,
             .lane_num = 2,
@@ -486,9 +486,30 @@ static esp_err_t imx219_set_digital_gain(esp_cam_sensor_device_t *dev, uint32_t 
     return ov64a40_write16(dev->sccb_handle, IMX219_REG_DIGITAL_GAIN_H, (uint16_t)val);
 }
 
-static esp_err_t ov64a40_set_readout_window(uint16_t n_window)
+static esp_err_t ov64a40_set_readout_window(esp_cam_sensor_device_t *dev, uint16_t n_window)
 {
-    return ESP_OK;
+    uint32_t x_increment = n_window % 7;
+    uint32_t y_increment = n_window / 8;
+
+    uint32_t x = x_increment * WINDOW_WIDTH;
+    uint32_t y = y_increment * WINDOW_HEIGHT;
+
+    esp_err_t ret;
+    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL2, OV64A40_HI(y));
+    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL3, OV64A40_LO(y));
+    
+    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL6, OV64A40_HI(WINDOW_WIDTH + 16 * 2 + y - 1));
+    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL7, OV64A40_LO(WINDOW_WIDTH + 16 * 2 + y- 1));
+
+    /* ISP windowing offsets */
+    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL10, OV64A40_HI(x + 17));
+    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL11, OV64A40_LO(x + 17));
+
+    // don't change those
+    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL12, OV64A40_HI(16));
+    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL13, OV64A40_LO(16));
+
+    return ret;
 }
 
 static esp_err_t ov64a40_set_test_pattern(esp_cam_sensor_device_t *dev, int value)
@@ -499,9 +520,8 @@ static esp_err_t ov64a40_set_test_pattern(esp_cam_sensor_device_t *dev, int valu
             return ov64a40_write(dev->sccb_handle, OV64A40_REG_TEST_PATTERN, OV64A40_TEST_PATTERN_DISABLED);
         case 1: // set test pattern
             return ov64a40_write(dev->sccb_handle, OV64A40_REG_TEST_PATTERN, OV64A40_TEST_PATTERN_TYPE1);
-
-        case 2: // set custom readout window
-            return ov64a40_set_readout_window(value - 2);
+        default:
+            return ov64a40_set_readout_window(dev, value - 2);
     }
     return ESP_OK;
     
@@ -718,7 +738,7 @@ static esp_err_t imx219_set_format(esp_cam_sensor_device_t *dev, const esp_cam_s
     if (format == NULL) {
         format = &imx219_format_info[OV64A40_DEFAULT_FORMAT_INDEX];
     }
-    const bool top_left_window = format->regs == ov64a40_mode_1920x1080_window_regs;
+    const bool top_left_window = format->regs == ov64a40_mode_1156x992_window_regs;
 
     /* Software reset, then apply: common -> 2-lane PLL -> pixel format -> mode. */
     ret = ov64a40_soft_reset(dev);
@@ -728,7 +748,7 @@ static esp_err_t imx219_set_format(esp_cam_sensor_device_t *dev, const esp_cam_s
     ret = ov64a40_write_array(dev->sccb_handle, ov64a40_2lane_regs);
     ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "write 2-lane regs failed");
     if (top_left_window) {
-        ret = ov64a40_write_array(dev->sccb_handle, ov64a40_mode_1920x1080_window_regs);
+        ret = ov64a40_write_array(dev->sccb_handle, ov64a40_mode_1156x992_window_regs);
     } else {
         ret = ov64a40_write_array(dev->sccb_handle, (const ov64a40_reginfo_t *)format->regs);
     }

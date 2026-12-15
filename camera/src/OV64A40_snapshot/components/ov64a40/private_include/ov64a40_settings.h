@@ -1234,7 +1234,10 @@ static const ov64a40_reginfo_t ov64a40_mode_1920x1080_regs[] = {
     {OV64A40_REG_END, 0x00}
 };
 
-static const ov64a40_reginfo_t ov64a40_mode_1920x1080_window_regs[] = {
+#define WINDOW_WIDTH 1156
+#define WINDOW_HEIGHT 992
+
+static const ov64a40_reginfo_t ov64a40_mode_1156x992_window_regs[] = {
     {0x0305, 0x78 }, {0x0306, 0x04 },
 	{0x0307, 0x01 }, {0x4837, 0x1a },
 	{0x4888, 0x10 }, {0x4860, 0x00 },
@@ -1248,8 +1251,8 @@ static const ov64a40_reginfo_t ov64a40_mode_1920x1080_window_regs[] = {
     {OV64A40_REG_TIMING_CTRL3, OV64A40_LO(0)},
     {OV64A40_REG_TIMING_CTRL4, OV64A40_HI(9280 - 1)},
     {OV64A40_REG_TIMING_CTRL5, OV64A40_LO(9280 - 1)},
-    {OV64A40_REG_TIMING_CTRL6, OV64A40_HI(1112 + 0 - 1)},
-    {OV64A40_REG_TIMING_CTRL7, OV64A40_LO(1112 + 0 - 1)},
+    {OV64A40_REG_TIMING_CTRL6, OV64A40_HI(WINDOW_WIDTH + 16 * 2 - 1)},
+    {OV64A40_REG_TIMING_CTRL7, OV64A40_LO(WINDOW_WIDTH + 16 * 2 - 1)},
 
 	/* ISP windowing offsets */
     {OV64A40_REG_TIMING_CTRL10, OV64A40_HI(17)},
@@ -1258,10 +1261,10 @@ static const ov64a40_reginfo_t ov64a40_mode_1920x1080_window_regs[] = {
     {OV64A40_REG_TIMING_CTRL13, OV64A40_LO(16)},
 
     /* Output size */
-    {OV64A40_REG_TIMING_CTRL8, OV64A40_HI(1920)},                /* 0x07 */
-    {OV64A40_REG_TIMING_CTRL9, OV64A40_LO(1920)},                /* 0x80 */
-    {OV64A40_REG_TIMING_CTRLA, OV64A40_HI(1080)},                /* 0x04 */
-    {OV64A40_REG_TIMING_CTRLB, OV64A40_LO(1080)},                /* 0x38 */
+    {OV64A40_REG_TIMING_CTRL8, OV64A40_HI(WINDOW_WIDTH)},
+    {OV64A40_REG_TIMING_CTRL9, OV64A40_LO(WINDOW_WIDTH)},
+    {OV64A40_REG_TIMING_CTRLA, OV64A40_HI(WINDOW_HEIGHT)},
+    {OV64A40_REG_TIMING_CTRLB, OV64A40_LO(WINDOW_HEIGHT)},
     
     {OV64A40_REG_TIMING_CTRLC, OV64A40_HI(5248)},   /* HTS/PPL */
     {OV64A40_REG_TIMING_CTRLD, OV64A40_LO(5248)},
