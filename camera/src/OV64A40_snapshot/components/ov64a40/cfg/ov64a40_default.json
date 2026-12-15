@@ -176,8 +176,8 @@
             "//range": "Broad initial bounds; calibrate against a measured OV64A40 white point.",
             "model": 0,
             "min_counted": 1000,
-            "min_red_gain_step": 0.5,
-            "min_blue_gain_step": 0.5,
+            "min_red_gain_step": 0.05,
+            "min_blue_gain_step": 0.05,
             "red_gain_scale": 1.0,
             "blue_gain_scale": 1.0,
             "range":

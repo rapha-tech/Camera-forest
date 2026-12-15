@@ -1241,13 +1241,13 @@ static const ov64a40_reginfo_t ov64a40_mode_1920x1080_window_regs[] = {
 	{0x4850, 0x43 }, {0x480C, 0x92 },
 	{0x5001, 0x21 }, {0x5000, 0x01 },
 
-    /* Keep the analogue readout full-width; select the output window in the ISP. */
+    /* Keep the 9280-pixel analogue readout full-width; crop in the ISP. */
 	{OV64A40_REG_TIMING_CTRL0, OV64A40_HI(0)},
     {OV64A40_REG_TIMING_CTRL1, OV64A40_LO(0)},
     {OV64A40_REG_TIMING_CTRL2, OV64A40_HI(0)},
     {OV64A40_REG_TIMING_CTRL3, OV64A40_LO(0)},
-    {OV64A40_REG_TIMING_CTRL4, OV64A40_HI(1952 - 1)},
-    {OV64A40_REG_TIMING_CTRL5, OV64A40_LO(1952 - 1)},
+    {OV64A40_REG_TIMING_CTRL4, OV64A40_HI(9280 - 1)},
+    {OV64A40_REG_TIMING_CTRL5, OV64A40_LO(9280 - 1)},
     {OV64A40_REG_TIMING_CTRL6, OV64A40_HI(1112 + 0 - 1)},
     {OV64A40_REG_TIMING_CTRL7, OV64A40_LO(1112 + 0 - 1)},
 

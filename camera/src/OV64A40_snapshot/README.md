@@ -39,10 +39,12 @@ ov64a40_snapshot: AE settled: luma 34 -> 42, exposure 1322 lines, gain index 41
 The CCM in the OV64A40 IPA config is the **identity matrix**. The IMX708's tuned
 matrix is deliberately not copied across: a colour matrix is a per-sensor,
 per-CFA measurement, and a borrowed one would look like tuning while being an
-unmeasured guess. Expect flat, slightly green-cast colour until it is measured
-against a colour chart. The NoIR variant makes that worse and harder — with no
-IR-cut filter, infrared contaminates all three channels, so any calibration has
-to be done under the light the camera will actually work in.
+unmeasured guess. AWB now has finer red/blue gain steps, and the window capture
+waits 5 seconds (about ten frames at 2 fps) before keeping a photo. Expect some
+green cast until the CCM is measured against a colour chart. The NoIR variant
+makes that worse and harder — with no IR-cut filter, infrared contaminates all
+three channels, so any calibration has to be done under the light the camera
+will actually work in.
 
 The AWB `rg`/`bg` bounds are also deliberately wider than the IMX708's, for the
 same reason: those were narrowed around a white point measured on that module,
@@ -54,7 +56,7 @@ which reads as a colour cast rather than as a broken config.
 
 | Macro | Default | What it does |
 | ----- | ------- | ------------ |
-| `AIM_SECONDS` | 4 | settling time before the keeper frame. Raise it if the trace is still moving when the window closes |
+| `AIM_SECONDS` | 5 | settling time before the keeper frame; the 2 fps window mode needs several frames for AE and AWB |
 | `IMAGE_OUT_SERIAL` | 1 | send the frame down the console as JPEG |
 | `IMAGE_OUT_SD` | 0 | also write a 24-bit BMP to `/sdcard/ov64a40.bmp`; costs ~8 s |
 | `TEST_PATTERN` | 0 | sensor colour bars. Clean bars mean the MIPI/CSI/ISP transport is healthy and a bad picture is optics or tuning |

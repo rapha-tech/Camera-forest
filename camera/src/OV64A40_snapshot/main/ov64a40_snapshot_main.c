@@ -73,14 +73,11 @@
 /*
  * Settling time before the keeper frame.
  *
- * Shorter than the IMX708 example's, which had to wait out a contrast-AF search
- * (a lens move plus a settle for each of ~20 scan points) on top of AE. Here
- * only AE and AWB have to converge, and both are frame-rate-limited feedback
- * loops rather than mechanical ones. The AE trace below prints what actually
- * happened, so if the luma column is still climbing when the window closes,
- * raise this rather than guessing.
+ * The window mode runs at 2 fps, so allow several frames for AE and AWB to
+ * converge before keeping one. The AE trace below shows whether exposure has
+ * settled; AWB also needs those frames to update its channel gains.
  */
-#define AIM_SECONDS         0
+#define AIM_SECONDS         5
 
 /*
  * Where captured frames go.
@@ -120,7 +117,7 @@
  * TEST_PATTERN: enable the sensor's Type1 pattern, which travels through the
  * MIPI -> CSI -> ISP path. It is a transport diagnostic, not a natural scene.
  */
-#define TEST_PATTERN        1
+#define TEST_PATTERN        0
 
 /*
  * POISON_BUFFERS: fill each capture buffer with a known byte before streaming
