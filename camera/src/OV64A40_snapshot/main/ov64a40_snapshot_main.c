@@ -28,8 +28,10 @@
 #include <sys/mman.h>
 #include "esp_log.h"
 #include "esp_check.h"
+#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "hal/isp_ll.h"
 #include "linux/videodev2.h"
 #include "esp_video_init.h"
 #include "esp_video_device.h"
@@ -115,11 +117,8 @@
 #define JPEG_QUALITY        90
 
 /*
- * TEST_PATTERN: ask the sensor for its internal colour bars. The bars are
- * generated after the pixel array, so they travel the whole MIPI -> CSI -> ISP
- * path. Clean bars mean the transport is healthy and any bad picture is
- * optics/exposure/ISP tuning; noisy bars mean the fault is upstream of the ISP
- * (link rate, lane count, data type, sensor mode).
+ * TEST_PATTERN: enable the sensor's Type1 pattern, which travels through the
+ * MIPI -> CSI -> ISP path. It is a transport diagnostic, not a natural scene.
  */
 #define TEST_PATTERN        1
 
@@ -487,7 +486,7 @@ void app_main(void)
         if (ioctl(fd, VIDIOC_S_EXT_CTRLS, &cs) != 0) {
             ESP_LOGW(TAG, "test pattern not accepted - capturing the live scene instead");
         } else {
-            ESP_LOGW(TAG, "SENSOR TEST PATTERN ON - expect colour bars, not a photo");
+            ESP_LOGW(TAG, "SENSOR TEST PATTERN TYPE1 ON - output is not a photo");
         }
     }
 #else
@@ -506,6 +505,11 @@ void app_main(void)
         ESP_LOGE(TAG, "starting camera stream failed: errno=%d", errno);
         goto done;
     }
+
+#if CONFIG_ESP_VIDEO_DISABLE_ISP_ERROR_INTERRUPT
+    isp_ll_enable_intr(ISP_LL_GET_HW(0), ISP_LL_EVENT_ERROR_MASK, false);
+    ESP_LOGW(TAG, "ISP error IRQs masked; FIFO overflow still indicates a capture-path problem");
+#endif
 
     struct v4l2_buffer buf;
 

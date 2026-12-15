@@ -29,10 +29,12 @@
 
 /* Pixel timing is shared by the sensor modes; each mode supplies its own HTS/VTS. */
 #define OV64A40_PIXEL_RATE         300000000 // from linux driver
-#define OV64A40_1920_HTS           3520
+#define OV64A40_1920_HTS           880 * 4 // PPL * 4
 #define OV64A40_1920_TLINE_NS      11733
-/* 2-lane link freq 456 MHz -> 912 Mbps per lane */
+/* Linux's 456 MHz link profile uses 912 Mbps per lane. */
 #define OV64A40_MIPI_CSI_LINE_RATE 912000000
+/* The window mode uses Linux's 360 MHz link profile to reduce burst bandwidth. */
+#define OV64A40_WINDOW_MIPI_LINE_RATE 720000000
 
 #define IMX219_LINESYNC_ENABLE    0   /* set 1 to emit line-sync short packets */
 
@@ -65,11 +67,11 @@ static const esp_cam_sensor_isp_info_t ov64a40_isp_info[] = {
         .isp_v1_info = {
             .version = SENSOR_ISP_INFO_VERSION_DEFAULT,
             .pclk = OV64A40_PIXEL_RATE,
-            .hts = OV64A40_1920_HTS,
-            .vts = 1397,
+            .hts = 5248 * 4,
+            .vts = 7072,
             .exp_def = IMX219_EXPOSURE_DEFAULT,
             .gain_def = IMX219_ANA_GAIN_DEFAULT,
-            .tline_ns = OV64A40_1920_TLINE_NS,
+            .tline_ns = 69973,
             .bayer_type = ESP_CAM_SENSOR_BAYER_BGGR,
         }
     }
@@ -95,7 +97,7 @@ static const esp_cam_sensor_format_t imx219_format_info[] = {
         .reserved = NULL,
     },
     [OV64A40_FMT_1920x1080_WINDOW] = {
-        .name = "MIPI_2lane_24Minput_1920x1080_window",
+        .name = "MIPI_2lane_24Minput_1920x1080_top_left_window",
         .format = ESP_CAM_SENSOR_PIXFORMAT_RAW10,
         .port = ESP_CAM_SENSOR_MIPI_CSI,
         .xclk = IMX219_XCLK_FREQ_HZ,
@@ -103,10 +105,10 @@ static const esp_cam_sensor_format_t imx219_format_info[] = {
         .height = 1080,
         .regs = ov64a40_mode_1920x1080_window_regs,
         .regs_size = ARRAY_SIZE(ov64a40_mode_1920x1080_window_regs),
-        .fps = 1,
+        .fps = 2,
         .isp_info = &ov64a40_isp_info[OV64A40_FMT_1920x1080_WINDOW],
         .mipi_info = {
-            .mipi_clk = OV64A40_MIPI_CSI_LINE_RATE,
+            .mipi_clk = OV64A40_WINDOW_MIPI_LINE_RATE,
             .lane_num = 2,
             .line_sync_en = IMX219_LINESYNC_ENABLE,
         },
@@ -114,31 +116,11 @@ static const esp_cam_sensor_format_t imx219_format_info[] = {
     }
 };
 
-/*
- * Which mode the sensor comes up in.
- *
- * Index 2 (1632x1232) exists because H.264 codes in 16x16 macroblocks and 1640
- * is 102.5 of them. Video builds want it; everything else is better off with
- * the full 1640-wide field of view, so the default stays index 0 and the video
- * example selects index 2 in its sdkconfig.defaults.
- */
-/*
- * Fall back to mode 0 if the Kconfig symbol is absent. It will be, in any build
- * tree whose sdkconfig predates this option and has not been reconfigured -
- * and without this the failure is "CONFIG_..._INDEX_DEFAULT undeclared" from
- * inside the driver, which points at the wrong thing entirely. This way a stale
- * tree quietly keeps the behaviour it already had.
- */
-#ifndef CONFIG_CAMERA_OV64A40_MIPI_IF_FORMAT_INDEX_DEFAULT
-#define CONFIG_CAMERA_OV64A40_MIPI_IF_FORMAT_INDEX_DEFAULT 0
-#endif
-
+/* Default to the unbinned 1920x1080 crop at the sensor's top-left corner. */
 #define OV64A40_DEFAULT_FORMAT_INDEX 1
-#define BINNING 0
-// #define OV64A40_DEFAULT_FORMAT_INDEX CONFIG_CAMERA_OV64A40_MIPI_IF_FORMAT_INDEX_DEFAULT
 
 #if OV64A40_DEFAULT_FORMAT_INDEX >= OV64A40_FORMAT_COUNT
-#error "CAMERA_OV64A40_MIPI_IF_FORMAT_INDEX_DEFAULT selects an unsupported mode"
+#error "OV64A40_DEFAULT_FORMAT_INDEX selects an unsupported format"
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -372,25 +354,12 @@ static esp_err_t imx219_apply_orientation(esp_cam_sensor_device_t *dev)
         return ESP_ERR_INVALID_STATE;
     }
 
-#if BINNING
-    esp_err_t ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_20, 1, 1, 1);
-    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set vertical binning failed");
-    ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_21, 4, 1, 1);
-    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set horizontal binning failed");
-    ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_21, 0, 1, 1);
-    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set horizontal data speed failed");
-#else
-    esp_err_t ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_20, 1, 1, 0);
-    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set vertical binning failed");
-    ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_21, 4, 1, 0);
-    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set horizontal binning failed");
-    ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_21, 0, 1, 0);
-    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set horizontal data speed failed");
-#endif
-
-    if (ret != ESP_OK) {
-        return ret;
-    }
+    esp_err_t ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_20,
+                                         2, 1, para->vflip);
+    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set vertical flip failed");
+    ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_21,
+                               2, 1, para->hmirror ? 0 : 1);
+    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set horizontal mirror failed");
 
     para->isp_info.isp_v1_info.bayer_type =
         imx219_bayer_by_flip[(para->hmirror ? 2 : 0) | (para->vflip ? 1 : 0)];
@@ -749,6 +718,7 @@ static esp_err_t imx219_set_format(esp_cam_sensor_device_t *dev, const esp_cam_s
     if (format == NULL) {
         format = &imx219_format_info[OV64A40_DEFAULT_FORMAT_INDEX];
     }
+    const bool top_left_window = format->regs == ov64a40_mode_1920x1080_window_regs;
 
     /* Software reset, then apply: common -> 2-lane PLL -> pixel format -> mode. */
     ret = ov64a40_soft_reset(dev);
@@ -757,25 +727,24 @@ static esp_err_t imx219_set_format(esp_cam_sensor_device_t *dev, const esp_cam_s
     ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "write common regs failed");
     ret = ov64a40_write_array(dev->sccb_handle, ov64a40_2lane_regs);
     ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "write 2-lane regs failed");
-    ret = ov64a40_write_array(dev->sccb_handle, (const ov64a40_reginfo_t *)format->regs);
+    if (top_left_window) {
+        ret = ov64a40_write_array(dev->sccb_handle, ov64a40_mode_1920x1080_window_regs);
+    } else {
+        ret = ov64a40_write_array(dev->sccb_handle, (const ov64a40_reginfo_t *)format->regs);
+    }
     ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "write mode regs failed");
 
-    /* Match Linux's masked subsampling updates; preserve flip and timing bits. */
-#if BINNING
-    ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_20, 1, 1, 1);
+    /*
+     * The standard mode matches Linux's 4x downscaled readout. The custom
+     * window uses the full-resolution mode and reads the selected crop 1:1.
+     */
+    const uint8_t binning = !top_left_window;
+    ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_20, 1, 1, binning);
     ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set vertical binning failed");
-    ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_21, 4, 1, 1);
+    ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_21, 4, 1, binning);
     ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set horizontal binning failed");
-    ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_21, 0, 1, 1);
+    ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_21, 0, 1, binning);
     ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set horizontal data speed failed");
-#else
-    ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_20, 1, 1, 0);
-    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set vertical binning failed");
-    ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_21, 4, 1, 0);
-    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set horizontal binning failed");
-    ret = ov64a40_set_reg_bits(dev->sccb_handle, OV64A40_REG_TIMING_CTRL_21, 0, 1, 0);
-    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set horizontal data speed failed");
-#endif
 
     ov64a40_log_geometry(dev);
 
