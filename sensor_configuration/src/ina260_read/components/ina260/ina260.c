@@ -5,84 +5,113 @@
  */
 
 #include <stdint.h>
-#include <stdio.h>
 #include "esp_log.h"
 #include "esp_err.h"
-#include "esp_check.h"
 #include "ina260.h"
 
 static const char *TAG = "INA260";
 
-i2c_master_dev_handle_t shtc3_device_create(i2c_master_bus_handle_t bus_handle, const uint16_t dev_addr, const uint32_t dev_speed)
+// focntion config à faire 
+/*esp_err_t ina260_set_config(
+    i2c_master_dev_handle_t dev_handle,
+    uint16_t config
+);*/
+
+i2c_master_dev_handle_t ina260_device_create(
+    i2c_master_bus_handle_t bus_handle,
+    uint16_t dev_addr,
+    uint32_t dev_speed
+)
 {
-    i2c_device_config_t dev_cfg = {
-        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-        .device_address = dev_addr,
-        .scl_speed_hz = dev_speed,
-        .scl_wait_us = 20000,
-    };
+    // Vérification du bus I2C
+    if (bus_handle == nullptr || dev_addr > 0x7F || dev_speed == 0) {
+    return nullptr;
+}
 
-    i2c_master_dev_handle_t dev_handle = NULL;
+    // Déclaration du handle
+    i2c_master_dev_handle_t dev_handle = nullptr;
 
-    // Add device to the I2C bus
-    esp_err_t ret = i2c_master_bus_add_device(bus_handle, &dev_cfg, &dev_handle);
+    // Configuration du périphérique
+    i2c_device_config_t dev_cfg = {};
+
+    dev_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+    dev_cfg.device_address = dev_addr;
+    dev_cfg.scl_speed_hz = dev_speed;
+
+    // Enregistrement du périphérique
+    esp_err_t ret = i2c_master_bus_add_device(
+        bus_handle,
+        &dev_cfg,
+        &dev_handle
+    );
+
+    // Gestion des erreurs
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to add SHTC3 device to I2C bus: %s", esp_err_to_name(ret));
-        return NULL;
+        ESP_LOGE(TAG, "Failed to add INA260 device: %s",
+                 esp_err_to_name(ret));
+        return nullptr;
     }
 
     return dev_handle;
 }
 
-esp_err_t shtc3_device_delete(i2c_master_dev_handle_t dev_handle)
+esp_err_t ina260_device_delete(
+    i2c_master_dev_handle_t dev_handle
+)
 {
-    return i2c_master_bus_rm_device(dev_handle);
+    // Vérification du handle
+    if (dev_handle == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    // Suppression du périphérique
+    esp_err_t ret = i2c_master_bus_rm_device(dev_handle);
+
+    // Gestion des erreurs
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to remove INA260 device: %s",
+                 esp_err_to_name(ret));
+        return ret;
+    }
+
+    return ESP_OK;
 }
 
-static esp_err_t shtc3_wake(i2c_master_dev_handle_t dev_handle)
+
+esp_err_t ina260_get_id(
+    i2c_master_dev_handle_t dev_handle,
+    uint16_t *manufacturer_id,
+    uint16_t *die_id
+)
 {
-    esp_err_t ret;
-    shtc3_register_w_t reg_addr = SHTC3_REG_WAKE;
-    uint8_t read_reg[2] = { reg_addr >> 8, reg_addr & 0xff };
-    
-    ret = i2c_master_transmit(dev_handle, read_reg, 2, -1);
-    ESP_RETURN_ON_ERROR(ret, TAG, "Failed to wake up SHTC3 sensor");
-    esp_rom_delay_us(SHTC3_WARMUP_US); //We need some time for sensor warm-up after wake
-    
-    return ret;
-}
+    // Vérification des paramètres
+    if (dev_handle == nullptr || manufacturer_id == nullptr || die_id == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
 
-static esp_err_t shtc3_sleep(i2c_master_dev_handle_t dev_handle)
-{
-    esp_err_t ret;
-    shtc3_register_w_t reg_addr = SHTC3_REG_SLEEP;
-    uint8_t read_reg[2] = { reg_addr >> 8, reg_addr & 0xff };
+    // Lecture du Manufacturer ID
+    esp_err_t ret = ina260_read_register(
+        dev_handle,
+        INA260_MANUFACTURER,
+        manufacturer_id
+    );
 
-    ret = i2c_master_transmit(dev_handle, read_reg, 2, -1);
-    ESP_RETURN_ON_ERROR(ret, TAG, "Failed to put SHTC3 sensor to sleep");
-    
-    return ret;
-}
+    if (ret != ESP_OK) {
+        return ret;
+    }
 
-esp_err_t shtc3_get_id(i2c_master_dev_handle_t dev_handle, uint8_t *id)
-{
-    esp_err_t ret;
-    shtc3_register_w_t reg_addr = SHTC3_REG_READ_ID;
-    uint8_t read_reg[2] = { reg_addr >> 8, reg_addr & 0xff };
-    uint8_t b_read[2] = {0};
+    // Lecture du Die ID
+    ret = ina260_read_register(
+        dev_handle,
+        INA260_DIE_ID,
+        die_id
+    );
 
-    ESP_RETURN_ON_FALSE(id, ESP_ERR_INVALID_ARG, TAG, "Invalid pointer: id cannot be NULL");
+    if (ret != ESP_OK) {
+        return ret;
+    }
 
-    shtc3_wake(dev_handle);
-    ret = i2c_master_transmit_receive(dev_handle, read_reg, 2, b_read, 2, 200);
-    ESP_RETURN_ON_ERROR(ret, TAG, "Failed to read SHTC3 ID");
-
-    // Copy the read ID to the provided id pointer
-    id[0] = b_read[0];
-    id[1] = b_read[1];
-
-    shtc3_sleep(dev_handle);
-    return ret;
+    return ESP_OK;
 }
 
 

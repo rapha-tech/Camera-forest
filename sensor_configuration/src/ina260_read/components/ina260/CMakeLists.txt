@@ -1,3 +1,6 @@
-idf_component_register(SRCS "ina260.c"
-                    INCLUDE_DIRS "."
-                    PRIV_REQUIRES esp_driver_i2c)
+
+idf_component_register(
+    SRCS "ina260.c"
+    INCLUDE_DIRS "include"
+    PRIV_REQUIRES esp_driver_i2c
+)
