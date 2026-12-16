@@ -9,6 +9,7 @@
 #include "esp_rom_crc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "driver/usb_serial_jtag_vfs.h"
 #include "driver/uart_vfs.h"
 #include "imx_serial_img.h"
 
@@ -34,6 +35,7 @@ esp_err_t imx_serial_send_blob(const char *name, const char *fmt,
      * into the middle of it. Silence both for the duration.
      */
     uart_vfs_dev_port_set_tx_line_endings(CONFIG_ESP_CONSOLE_UART_NUM, ESP_LINE_ENDINGS_LF);
+     usb_serial_jtag_vfs_set_tx_line_endings(ESP_LINE_ENDINGS_LF);
     esp_log_level_t prev = esp_log_level_get("*");
     esp_log_level_set("*", ESP_LOG_NONE);
 
@@ -74,6 +76,7 @@ esp_err_t imx_serial_send_blob(const char *name, const char *fmt,
 
     esp_log_level_set("*", prev);
     uart_vfs_dev_port_set_tx_line_endings(CONFIG_ESP_CONSOLE_UART_NUM, ESP_LINE_ENDINGS_CRLF);
+    usb_serial_jtag_vfs_set_tx_line_endings(ESP_LINE_ENDINGS_CRLF);
 
     if (sent != len) {
         ESP_LOGE(TAG, "%s: sent %u of %u bytes", name, (unsigned)sent, (unsigned)len);

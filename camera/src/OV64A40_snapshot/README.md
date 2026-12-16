@@ -1,7 +1,7 @@
 # OV64A40 snapshot
 
 Takes one photograph with a Omnivision OV64A40 on
-an ESP32-P4 and sends it down the console UART as a JPEG. No SD card needed.
+an ESP32-P4 and sends it over the console serial link as a JPEG. No SD card needed.
 
 
 ## Build and run
@@ -13,6 +13,22 @@ idf.py set-target esp32p4
 The JPEG lands in `shot/ov64a40.jpg`. `capture.py` owns the serial port for
 the whole run — flashing, resetting, and reading the framed payload back out —
 so close any other monitor first or esptool fails with `Access is denied`.
+Choose a sensor window with `python capture.py --window-num 12`; valid window
+numbers are 0-55, and the default is 6. The number is sent over USB Serial/JTAG
+when the board prompts, so use that interface's port (for example,
+`/dev/ttyACM0` on Linux).
+
+Capture and assemble the complete 8×7 window mosaic with:
+
+```bash
+python capture_mosaic.py --port /dev/ttyACM0 --flash
+```
+
+`--flash` flashes once before the first tile; omit it if the current firmware
+is already flashed. A Tk canvas fills in as each 1156×992 tile arrives. The
+full-resolution PNG is saved to `../captures/ov64a40_mosaic/ov64a40_mosaic.png`
+by default, alongside the individual tile captures. Pillow is required
+(`python -m pip install pillow`).
 
 Board defaults target the FireBeetle AI ESP32-P4: camera SCCB on I2C port 0,
 SCL `GPIO8` / SDA `GPIO7`, and no reset or power-down routed (the Pi 15-pin CSI

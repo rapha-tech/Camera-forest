@@ -15,6 +15,9 @@ Run it from anywhere; it works out which project to flash:
     # from inside any example directory
     python ../../tools/capture.py --flash
 
+    # choose a sensor window (0-55; defaults to 6)
+    python capture.py --window-num 12
+
     # or point at a project explicitly, from anywhere
     python tools/capture.py --flash --project components/esp_cam_sensor_imx/examples/imx708_snapshot
 
@@ -75,6 +78,7 @@ DONE_MARK = b'==== done'
 # purpose: it is how a scripted --keys run stays in step with the board, which
 # is busy for ~7 s per capture and says nothing meanwhile.
 MODE_PROMPT = b'MODESEL> '
+WINDOW_NUM_PROMPT = b'WINDOW_NUM> '
 
 
 def echo_console(buf, pos, out=sys.stdout):
@@ -249,6 +253,8 @@ def main():
                     help='ceiling on how long to listen. Capture stops as soon as the '
                          'board reports it is done, so this only matters when a run '
                          'never gets there; a sweep needs ~25 s per position.')
+    ap.add_argument('--window-num', type=int, choices=range(56), default=6,
+                    help='OV64A40 sensor window number (0-55; default: 6)')
     ap.add_argument('--out', default='capture',
                     help='output directory name, created under <repo>/captures/ '
                          '(which .gitignore already covers). An absolute path is '
@@ -317,11 +323,16 @@ def main():
     buf = bytearray()
     echo_pos, echo_skip = 0, 0
     prompts_answered = 0
+    window_num_sent = False
     t0 = time.time()
     while time.time() - t0 < args.seconds:
         d = s.read(65536)
         if d:
             buf += d
+            if not window_num_sent and WINDOW_NUM_PROMPT in buf:
+                s.write(f'W{args.window_num}\n'.encode('ascii'))
+                window_num_sent = True
+                print(f'--- sent window command W{args.window_num} ---')
             if args.interactive:
                 if echo_skip:
                     have = min(echo_skip, len(buf) - echo_pos)

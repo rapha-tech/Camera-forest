@@ -488,7 +488,7 @@ static esp_err_t imx219_set_digital_gain(esp_cam_sensor_device_t *dev, uint32_t 
 
 static esp_err_t ov64a40_set_readout_window(esp_cam_sensor_device_t *dev, uint16_t n_window)
 {
-    uint32_t x_increment = n_window % 7;
+    uint32_t x_increment = n_window % 8;
     uint32_t y_increment = n_window / 8;
 
     uint32_t x = x_increment * WINDOW_WIDTH;

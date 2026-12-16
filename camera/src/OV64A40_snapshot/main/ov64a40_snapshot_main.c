@@ -45,6 +45,7 @@
 #include "esp_cache.h"
 #include "esp_heap_caps.h"
 #include "driver/jpeg_encode.h"
+#include "driver/usb_serial_jtag.h"
 
 #include "imx_serial_img.h"
 
@@ -117,7 +118,8 @@
  * TEST_PATTERN: enable the sensor's Type1 pattern, which travels through the
  * MIPI -> CSI -> ISP path. It is a transport diagnostic, not a natural scene.
  */
-#define WINDOW_NUM          6
+#define WINDOW_NUM_MAX      55
+#define WINDOW_INPUT_TIMEOUT_MS 5000
 #define TEST_PATTERN        0
 
 /*
@@ -135,6 +137,93 @@
 #define FRAME_WAIT_MS       2000
 
 static const char *TAG = "ov64a40_snapshot";
+
+static bool read_window_num(int *window_num)
+{
+    usb_serial_jtag_driver_config_t usb_config = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+    if (!usb_serial_jtag_is_driver_installed()) {
+        esp_err_t ret = usb_serial_jtag_driver_install(&usb_config);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "USB serial/JTAG driver install failed: %s", esp_err_to_name(ret));
+            return false;
+        }
+    }
+
+    char line[16];
+    size_t len = 0;
+    bool line_received = false;
+    int input_source = 0;
+    TickType_t start = xTaskGetTickCount();
+    TickType_t timeout = pdMS_TO_TICKS(WINDOW_INPUT_TIMEOUT_MS);
+    printf("WINDOW_NUM> ");
+    fflush(stdout);
+    /* USB Serial/JTAG is the output mirror; also accept input on the primary UART. */
+    while ((TickType_t)(xTaskGetTickCount() - start) < timeout) {
+        uint8_t ch;
+        int n = 0;
+        int read_source = 0;
+        if (input_source != 2) {
+            n = usb_serial_jtag_read_bytes(&ch, 1, 0);
+            if (n == 1) {
+                read_source = 1;
+            }
+        }
+        if (n != 1 && input_source != 1) {
+            n = read(STDIN_FILENO, &ch, 1);
+            if (n == 1) {
+                read_source = 2;
+            }
+            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                ESP_LOGE(TAG, "reading window number from console failed: errno=%d", errno);
+                return false;
+            }
+        }
+        if (n != 1) {
+            vTaskDelay(1);
+            continue;
+        }
+        if (ch == '\r' || ch == '\n') {
+            if (len == 0) {
+                continue;
+            }
+            line_received = true;
+            break;
+        }
+        if (input_source == 0) {
+            input_source = read_source;
+        }
+        if (len + 1 >= sizeof(line)) {
+            ESP_LOGE(TAG, "window number input is too long");
+            return false;
+        }
+        line[len++] = (char)ch;
+    }
+    if (!line_received) {
+        ESP_LOGE(TAG, "timed out waiting for window number over serial input");
+        return false;
+    }
+    line[len] = '\0';
+
+    errno = 0;
+    char *end;
+    char *marker = strchr(line, 'W');
+    char *number = marker != NULL ? marker + 1 : line;
+    long value = strtol(number, &end, 10);
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') {
+        end++;
+    }
+    if (errno == ERANGE || end == number || *end != '\0'
+            || value < 0 || value > WINDOW_NUM_MAX) {
+        ESP_LOGE(TAG, "invalid window command; expected W0 through W%d",
+                 WINDOW_NUM_MAX);
+        return false;
+    }
+
+    *window_num = (int)value;
+    ESP_LOGI(TAG, "received window command over %s",
+             input_source == 1 ? "USB Serial/JTAG" : "primary UART");
+    return true;
+}
 
 static const esp_video_init_csi_config_t csi_config[] = {{
     .sccb_config = {
@@ -373,7 +462,14 @@ static uint32_t frame_luma(const uint8_t *rgb565, uint32_t w, uint32_t h)
 void app_main(void)
 {
     bool capture_succeeded = false;
+    int window_num;
     ESP_LOGI(TAG, "OV64A40 snapshot");
+
+    if (!read_window_num(&window_num)) {
+        ESP_LOGI(TAG, "==== done — invalid window number ====");
+        return;
+    }
+    ESP_LOGI(TAG, "using sensor window %d", window_num);
 
 #if IMAGE_OUT_SD
     if (sd_mount() != ESP_OK) {
@@ -489,12 +585,13 @@ void app_main(void)
     }
 #else
     {
-        struct v4l2_ext_control c = { .id = V4L2_CID_TEST_PATTERN, .value = 2 + WINDOW_NUM };
+        struct v4l2_ext_control c = { .id = V4L2_CID_TEST_PATTERN, .value = 2 + window_num };
         struct v4l2_ext_controls cs = { .ctrl_class = V4L2_CTRL_CLASS_IMAGE_PROC, .count = 1, .controls = &c };
         if (ioctl(fd, VIDIOC_S_EXT_CTRLS, &cs) != 0) {
-            ESP_LOGW(TAG, "test pattern not accepted - capturing the live scene instead");
+            ESP_LOGE(TAG, "selecting window %d failed: errno=%d", window_num, errno);
+            goto done;
         } else {
-            ESP_LOGW(TAG, "SENSOR TEST PATTERN OFF");
+            ESP_LOGI(TAG, "selected sensor window %d", window_num);
         }
     }
 #endif
@@ -590,7 +687,7 @@ void app_main(void)
                 goto done;
             }
         }
-    } while (esp_log_timestamp() < t_end);
+    } while (frames_seen < 4);
 
     ESP_LOGI(TAG, "captured frame: bytesused=%" PRIu32 " (expected %" PRIu32 ")",
              buf.bytesused, w * h * 2);
