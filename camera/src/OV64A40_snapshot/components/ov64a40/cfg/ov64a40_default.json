@@ -44,61 +44,6 @@
                 }
             ]
         },
-        "agc":
-        {
-            "exposure":
-            {
-                "frame_delay": 2,
-                "adjust_delay": 0
-            },
-            "gain":
-            {
-                "//max": "Matches the gain range currently exposed by the driver; verify against measured OV64A40 gain.",
-                "min_step": 0.0001,
-                "frame_delay": 2,
-                "max": 10.667
-            },
-            "//anti_flicker": "Recheck the 60 Hz anti-flicker behavior after sensor timing is validated.",
-            "anti_flicker":
-            {
-                "mode": "full",
-                "ac_freq": 60
-            },
-            "f_n0": 1,
-            "luma_adjust":
-            {
-                "target_low": 50,
-                "target_high": 150,
-                "target": 100,
-                "low_threshold": 30,
-                "low_regions": 10,
-                "high_threshold": 220,
-                "high_regions": 10,
-                "weight":
-                [
-                    1, 1, 1, 1, 1,
-                    1, 2, 2, 2, 1,
-                    1, 2, 4, 2, 1,
-                    1, 2, 2, 2, 1,
-                    1, 1, 1, 1, 1
-                ]
-            },
-            "mode": "low_light_priority",
-            "high_light_priority":
-            {
-                "low_threshold": 120,
-                "high_threshold": 180,
-                "weight_offset": 5,
-                "luma_offset": 5
-            },
-            "low_light_priority":
-            {
-                "low_threshold": 40,
-                "high_threshold": 80,
-                "weight_offset": 10,
-                "luma_offset": 10
-            }
-        },
         "aen": {
             "gamma":
             {
@@ -170,25 +115,6 @@
                     ]
                 }
             }
-        },
-        "awb":
-        {
-            "//range": "Broad initial bounds; calibrate against a measured OV64A40 white point.",
-            "model": 0,
-            "min_counted": 1000,
-            "min_red_gain_step": 0.05,
-            "min_blue_gain_step": 0.05,
-            "red_gain_scale": 1.0,
-            "blue_gain_scale": 1.0,
-            "range":
-            {
-                "green": { "max": 220, "min": 180 },
-                "rg":    { "max": 1.2000, "min": 0.3000 },
-                "bg":    { "max": 1.2000, "min": 0.3000 }
-            },
-            "green_luma_env": "ae.luma.avg",
-            "green_luma_init": 200,
-            "green_luma_step_ratio": 0.3
         },
         "acc": {
             "saturation":

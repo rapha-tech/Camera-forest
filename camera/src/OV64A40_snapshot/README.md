@@ -41,38 +41,31 @@ board.
 
 ```
 ov64a40: detected OV64A40, PID=0x0219
-ov64a40: set format: MIPI_2lane_24Minput_RAW10_1640x1232_30fps
-ov64a40_snapshot: AE headroom: exposure 4..1759 lines
-ov64a40_snapshot: AE headroom: gain menu 0..41, max 10667 milli
+ov64a40_snapshot: fixed settings: exposure=1200 lines, gain index=9, red gain=1.000, blue gain=1.000
 ov64a40_snapshot:    t (ms) | luma | exp | gain_idx
-ov64a40_snapshot:        50 |   34 | 1322 | 12
-ov64a40_snapshot:        90 |   34 | 1322 | 41
-ov64a40_snapshot:       120 |   42 | 1322 | 41
-ov64a40_snapshot: AE settled: luma 34 -> 42, exposure 1322 lines, gain index 41
+ov64a40_snapshot:        50 |   34 | 1200 | 9
+ov64a40_snapshot: keeper frame luma=42, exposure=1200 lines, gain index=9
 ```
-## Colour is not calibrated
+## Fixed image settings
 
-The CCM in the OV64A40 IPA config is the **identity matrix**. The IMX708's tuned
-matrix is deliberately not copied across: a colour matrix is a per-sensor,
-per-CFA measurement, and a borrowed one would look like tuning while being an
-unmeasured guess. AWB now has finer red/blue gain steps, and the window capture
-waits 5 seconds (about ten frames at 2 fps) before keeping a photo. Expect some
-green cast until the CCM is measured against a colour chart. The NoIR variant
-makes that worse and harder — with no IR-cut filter, infrared contaminates all
-three channels, so any calibration has to be done under the light the camera
-will actually work in.
-
-The AWB `rg`/`bg` bounds are also deliberately wider than the IMX708's, for the
-same reason: those were narrowed around a white point measured on that module,
-and reusing them here would fail in the worse direction — if no pixel falls
-inside the box, `min_counted` is never reached and AWB simply never updates,
-which reads as a colour cast rather than as a broken config.
+Every tile uses the same manual sensor exposure, sensor gain, and ISP red/blue
+white-balance gains. The starting values are in
+[`main/ov64a40_snapshot_main.c`](main/ov64a40_snapshot_main.c):
+`FIXED_EXPOSURE_LINES` (1200), `FIXED_GAIN_INDEX` (9),
+`FIXED_RED_GAIN` (1.0), and `FIXED_BLUE_GAIN` (1.0). Adjust these constants
+and reflash to tune the mosaic. Automatic exposure and white balance are
+disabled in the default ISP configuration so they cannot override these
+settings. The fixed 1.0 white-balance gains are neutral, not a color
+calibration; the OV64A40 CCM remains the identity matrix and has not been
+measured against a color chart. With a NoIR module, infrared can contaminate
+all three channels, so final color calibration must use the lighting under
+which the camera will operate.
 
 ## Switches in the source
 
 | Macro | Default | What it does |
 | ----- | ------- | ------------ |
-| `AIM_SECONDS` | 5 | settling time before the keeper frame; the 2 fps window mode needs several frames for AE and AWB |
+| `AIM_SECONDS` | 1 | warm-up time before selecting the keeper frame; exposure, gain, and white balance are fixed |
 | `IMAGE_OUT_SERIAL` | 1 | send the frame down the console as JPEG |
 | `IMAGE_OUT_SD` | 0 | also write a 24-bit BMP to `/sdcard/ov64a40.bmp`; costs ~8 s |
 | `TEST_PATTERN` | 0 | sensor colour bars. Clean bars mean the MIPI/CSI/ISP transport is healthy and a bad picture is optics or tuning |

@@ -5,17 +5,13 @@
  *
  * OV64A40 single-frame snapshot for the Waveshare ESP32-P4-WIFI6.
  *
- * Streams the OV64A40 camera module, holds for a few
- * seconds so the ISP's auto-exposure and white balance can converge, then keeps
- * one frame and ships it down the console UART as a JPEG. tools/capture.py at
- * the repo root receives it and writes the .jpg.
+ * Streams the OV64A40 camera module, applies fixed exposure, sensor gain, and
+ * white-balance gains, then keeps one frame and ships it down the console UART
+ * as a JPEG. tools/capture.py at the repo root receives it and writes the .jpg.
  *
  * This is the IMX708 snapshot example with the autofocus removed - the v2
- * module is fixed-focus and has no VCM on the bus - and an AE convergence trace
- * put in its place. That trace is the closest thing this sensor has to the
- * IMX708's focus log: a mean luma that moves for the first few frames and then
- * settles is the runtime proof that the IPA config actually loaded, and a
- * column that never moves at all means it did not.
+ * module is fixed-focus and has no VCM on the bus. Fixed imaging controls keep
+ * the separate tile captures consistent.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +31,7 @@
 #include "linux/videodev2.h"
 #include "esp_video_init.h"
 #include "esp_video_device.h"
+#include "esp_video_isp_ioctl.h"
 #include "esp_video_ioctl.h"
 #include "esp_cam_sensor_types.h"
 
@@ -72,13 +69,20 @@
 #define OUT_PATH            SD_MOUNT_POINT "/ov64a40.bmp"
 
 /*
- * Settling time before the keeper frame.
- *
- * The window mode runs at 2 fps, so allow several frames for AE and AWB to
- * converge before keeping one. The AE trace below shows whether exposure has
- * settled; AWB also needs those frames to update its channel gains.
+ * Warm-up time before selecting the keeper frame. Fixed imaging controls are
+ * applied independently of this delay.
  */
 #define AIM_SECONDS         1
+
+/*
+ * Shared manual settings for every mosaic tile. Exposure is in sensor lines,
+ * sensor gain is the driver's menu index, and ISP white-balance gains are
+ * multipliers (1.0 is neutral).
+ */
+#define FIXED_EXPOSURE_LINES 1200
+#define FIXED_GAIN_INDEX     9
+#define FIXED_RED_GAIN       1.5f
+#define FIXED_BLUE_GAIN      1.5f
 
 /*
  * Where captured frames go.
@@ -419,8 +423,7 @@ static const uint8_t *stage_frame(int fd, struct v4l2_buffer *buf, uint32_t w, u
  * Read one V4L2 control, or -1 if it is not available.
  *
  * esp_video routes S_/G_EXT_CTRLS only - it has no VIDIOC_G_CTRL case at all -
- * so the ext-controls form is the only one that works here, and it is also the
- * path the AE itself drives these two controls through.
+ * so the ext-controls form is the only one that works here.
  */
 static int ctrl_get(int fd, uint32_t id)
 {
@@ -433,12 +436,54 @@ static int ctrl_get(int fd, uint32_t id)
     return c.value;
 }
 
+static bool apply_fixed_controls(int camera_fd, int isp_fd)
+{
+    struct v4l2_ext_control sensor_controls[] = {
+        { .id = V4L2_CID_EXPOSURE, .value = FIXED_EXPOSURE_LINES },
+        { .id = V4L2_CID_GAIN, .value = FIXED_GAIN_INDEX },
+    };
+    struct v4l2_ext_controls controls = {
+        .ctrl_class = V4L2_CTRL_CLASS_USER,
+        .count = sizeof(sensor_controls) / sizeof(sensor_controls[0]),
+        .controls = sensor_controls,
+    };
+    if (ioctl(camera_fd, VIDIOC_S_EXT_CTRLS, &controls) != 0) {
+        ESP_LOGE(TAG, "setting fixed exposure/gain failed: errno=%d", errno);
+        return false;
+    }
+
+    esp_video_isp_wb_t wb = {
+        .enable = true,
+        .red_gain = FIXED_RED_GAIN,
+        .blue_gain = FIXED_BLUE_GAIN,
+    };
+    struct v4l2_ext_control wb_control = {
+        .id = V4L2_CID_USER_ESP_ISP_WB,
+        .p_u8 = (uint8_t *)&wb,
+        .size = sizeof(wb),
+    };
+    controls = (struct v4l2_ext_controls) {
+        .ctrl_class = V4L2_CTRL_CLASS_USER,
+        .count = 1,
+        .controls = &wb_control,
+    };
+    if (ioctl(isp_fd, VIDIOC_S_EXT_CTRLS, &controls) != 0) {
+        ESP_LOGE(TAG, "setting fixed ISP white-balance gains failed: errno=%d", errno);
+        return false;
+    }
+
+    ESP_LOGI(TAG, "fixed settings: exposure=%d lines, gain index=%d, "
+                  "red gain=%.3f, blue gain=%.3f",
+             FIXED_EXPOSURE_LINES, FIXED_GAIN_INDEX, FIXED_RED_GAIN, FIXED_BLUE_GAIN);
+    return true;
+}
+
 /*
  * Mean luma of the frame, on a 0-255 scale, from the RGB565 buffer.
  *
  * Rec.601 weights on the expanded channels. Subsampled to a few thousand pixels
- * because this runs once per frame inside the aim loop and the number only has
- * to be good enough to show AE converging, not to be photometric.
+ * because this runs once per frame during warm-up and only needs to be
+ * consistent enough to diagnose the capture.
  */
 static uint32_t frame_luma(const uint8_t *rgb565, uint32_t w, uint32_t h)
 {
@@ -483,9 +528,17 @@ void app_main(void)
 
     int fd = open(CAM_DEV_PATH, O_RDONLY);
     if (fd < 0) { ESP_LOGE(TAG, "open %s failed", CAM_DEV_PATH); return; }
+    int isp_fd = open(ESP_VIDEO_ISP1_DEVICE_NAME, O_RDWR);
+    if (isp_fd < 0) {
+        ESP_LOGE(TAG, "open %s failed: errno=%d", ESP_VIDEO_ISP1_DEVICE_NAME, errno);
+        close(fd);
+        esp_video_deinit();
+        return;
+    }
     struct timeval dqbuf_timeout = { .tv_sec = FRAME_WAIT_MS / 1000 };
     if (ioctl(fd, VIDIOC_S_DQBUF_TIMEOUT, &dqbuf_timeout) != 0) {
         ESP_LOGE(TAG, "setting frame wait timeout failed: errno=%d", errno);
+        close(isp_fd);
         close(fd);
         esp_video_deinit();
         return;
@@ -600,6 +653,9 @@ void app_main(void)
         ESP_LOGE(TAG, "starting camera stream failed: errno=%d", errno);
         goto done;
     }
+    if (!apply_fixed_controls(fd, isp_fd)) {
+        goto done;
+    }
 
 #if CONFIG_ESP_VIDEO_DISABLE_ISP_ERROR_INTERRUPT
     isp_ll_enable_intr(ISP_LL_GET_HW(0), ISP_LL_EVENT_ERROR_MASK, false);
@@ -608,50 +664,18 @@ void app_main(void)
 
     struct v4l2_buffer buf;
 
-    /*
-     * The AE's ceilings, so the trace below can be read against them. Exposure
-     * is capped at the mode's frame length (VTS - 4), not at the register
-     * width, and gain at the last entry of the driver's gain menu. A trace that
-     * flattens with both of these reached is an AE that has run out of road in
-     * a dark scene; one that flattens well short of them has decided to stop,
-     * which is a tuning question, not a limit.
-     */
-    {
-        struct v4l2_query_ext_ctrl q = { .id = V4L2_CID_EXPOSURE };
-        if (ioctl(fd, VIDIOC_QUERY_EXT_CTRL, &q) == 0) {
-            ESP_LOGI(TAG, "AE headroom: exposure %lld..%lld lines",
-                     (long long)q.minimum, (long long)q.maximum);
-        }
-        struct v4l2_querymenu qm = { .id = V4L2_CID_GAIN };
-        int n = 0;
-        long long top = 0;
-        for (qm.index = 0; ioctl(fd, VIDIOC_QUERYMENU, &qm) == 0; qm.index++) {
-            top = qm.value;
-            n++;
-        }
-        if (n) {
-            ESP_LOGI(TAG, "AE headroom: gain menu 0..%d, max %lld milli", n - 1, top);
-        }
-    }
-
-    ESP_LOGI(TAG, "aim the camera — settling for %d s...", AIM_SECONDS);
+    ESP_LOGI(TAG, "warming up for %d s...", AIM_SECONDS);
     ESP_LOGI(TAG, "   t (ms) | luma | exp | gain_idx");
 
     /*
-     * Recycle frames for the aim window so AE and AWB converge, then keep the
-     * last one. The luma column is the diagnostic: it should move over the
-     * first frames and then flatten. A column that never moves at all means the
-     * IPA config did not load and nothing is driving exposure - the same
-     * condition esp_video reports upstream as "failed to get configuration to
-     * initialize ISP controller", which is easy to miss in the boot log.
+     * Recycle frames during ISP warm-up, then keep the last one. Exposure,
+     * gain, and white balance are fixed and independent of the selected crop.
      */
     uint32_t t_start = esp_log_timestamp();
     uint32_t t_end = t_start + AIM_SECONDS * 1000;
     uint32_t luma_prev = UINT32_MAX;
     int exp_prev = -2, gain_prev = -2;   /* -1 is "no such control", so start outside it */
-    uint32_t luma_first = 0, luma_last = 0;
     uint32_t frames_seen = 0;
-    bool first = true;
     do {
         buf = (struct v4l2_buffer){ .type = type, .memory = V4L2_MEMORY_MMAP };
         if (ioctl(fd, VIDIOC_DQBUF, &buf) != 0) {
@@ -662,12 +686,8 @@ void app_main(void)
 
         frames_seen++;
         uint32_t luma = frame_luma(buffer[buf.index], w, h);
-        luma_last = luma;
-        if (first) { luma_first = luma; first = false; }
         /*
-         * Print on any movement, in luma OR in what AE is asking the sensor
-         * for. Luma alone is ambiguous: a flat column can mean AE converged,
-         * or that it is still pushing and the scene will not respond.
+         * Luma can vary with each crop; sensor controls should not.
          */
         int exp = ctrl_get(fd, V4L2_CID_EXPOSURE);
         int gidx = ctrl_get(fd, V4L2_CID_GAIN);
@@ -687,19 +707,13 @@ void app_main(void)
                 goto done;
             }
         }
-    } while (frames_seen < 4);
+    } while (frames_seen < 2);
 
     ESP_LOGI(TAG, "captured frame: bytesused=%" PRIu32 " (expected %" PRIu32 ")",
              buf.bytesused, w * h * 2);
-    if (luma_first == luma_last) {
-        ESP_LOGW(TAG, "mean luma never moved (%" PRIu32 ") - AE is probably not running. "
-                      "Check for 'failed to get configuration to initialize ISP controller' "
-                      "above, which means the OV64A40 IPA config did not load.",
-                 luma_last);
-    } else {
-        ESP_LOGI(TAG, "AE settled: luma %" PRIu32 " -> %" PRIu32 ", exposure %d lines, gain index %d",
-                 luma_first, luma_last, ctrl_get(fd, V4L2_CID_EXPOSURE), ctrl_get(fd, V4L2_CID_GAIN));
-    }
+    ESP_LOGI(TAG, "keeper frame luma=%" PRIu32 ", exposure=%d lines, gain index=%d",
+             frame_luma(buffer[buf.index], w, h),
+             ctrl_get(fd, V4L2_CID_EXPOSURE), ctrl_get(fd, V4L2_CID_GAIN));
 
 #if POISON_BUFFERS
     {
@@ -740,6 +754,7 @@ void app_main(void)
 
 done:
     ioctl(fd, VIDIOC_STREAMOFF, &type);
+    close(isp_fd);
     close(fd);
     esp_video_deinit();
 #if IMAGE_OUT_SD
