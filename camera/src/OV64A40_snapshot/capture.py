@@ -5,7 +5,7 @@ The port can only have one owner. `idf.py monitor` holds it, so a monitor left
 running in another terminal makes `idf.py flash` fail with "Access is denied" -
 and a monitor cannot extract a binary payload anyway, since it mangles the bytes
 it prints. This script is the single owner: it flashes (optionally), resets the
-board, captures the stream, and pulls the images out of it.
+board once, captures the stream, and pulls the images out of it.
 
 Run it from anywhere; it works out which project to flash:
 
@@ -17,6 +17,9 @@ Run it from anywhere; it works out which project to flash:
 
     # choose a sensor window (0-55; defaults to 6)
     python capture.py --window-num 12
+
+    # capture several windows in order without rebooting between them
+    python capture.py --windows 0,1,2,3
 
     # or point at a project explicitly, from anywhere
     python tools/capture.py --flash --project components/esp_cam_sensor_imx/examples/imx708_snapshot
@@ -225,6 +228,17 @@ def parse_extra(raw):
     return out
 
 
+def parse_window_list(value):
+    """Parse a comma-separated list of OV64A40 window numbers."""
+    try:
+        windows = [int(item.strip()) for item in value.split(',')]
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError('windows must be comma-separated integers') from exc
+    if not windows or any(window < 0 or window > 55 for window in windows):
+        raise argparse.ArgumentTypeError('windows must be between 0 and 55')
+    return windows
+
+
 def parse_frame_table(buf, expect):
     """Capture timestamps, in ms, from the VIDFRAME lines the board prints.
 
@@ -255,6 +269,8 @@ def main():
                          'never gets there; a sweep needs ~25 s per position.')
     ap.add_argument('--window-num', type=int, choices=range(56), default=6,
                     help='OV64A40 sensor window number (0-55; default: 6)')
+    ap.add_argument('--windows', type=parse_window_list, default=None,
+                    help='capture these window numbers in order without resetting the board')
     ap.add_argument('--out', default='capture',
                     help='output directory name, created under <repo>/captures/ '
                          '(which .gitignore already covers). An absolute path is '
@@ -278,6 +294,7 @@ def main():
                          'board back, so modes can be picked by hand while it runs.')
     args = ap.parse_args()
 
+    window_nums = args.windows if args.windows is not None else [args.window_num]
     project = resolve_project(args.project)
 
     if args.flash:
@@ -319,20 +336,50 @@ def main():
     keys = [k.strip() for k in args.keys.split(',')] if args.keys else []
     if args.interactive:
         print('--- interactive: press 0-4 for a mode, q to finish ---')
-    print(f'--- listening on {args.port} at {args.baud} for up to {args.seconds:.0f}s ---')
+    timeout = args.seconds * len(window_nums) if args.windows is not None else args.seconds
+    print(f'--- listening on {args.port} at {args.baud} for up to {timeout:.0f}s ---')
     buf = bytearray()
     echo_pos, echo_skip = 0, 0
     prompts_answered = 0
-    window_num_sent = False
+    windows_sent = 0
+    batch_frame_index = 0
+    batch_frame_pos = 0
     t0 = time.time()
-    while time.time() - t0 < args.seconds:
+    while time.time() - t0 < timeout:
         d = s.read(65536)
         if d:
             buf += d
-            if not window_num_sent and WINDOW_NUM_PROMPT in buf:
-                s.write(f'W{args.window_num}\n'.encode('ascii'))
-                window_num_sent = True
-                print(f'--- sent window command W{args.window_num} ---')
+            if args.windows is not None:
+                while batch_frame_index < len(window_nums):
+                    frame_header = HDR.search(buf, batch_frame_pos)
+                    if not frame_header:
+                        break
+                    frame_end = frame_header.end() + int(frame_header.group(5))
+                    if len(buf) < frame_end:
+                        break
+                    if frame_header.group(2) == b'jpeg':
+                        payload = bytes(buf[frame_header.end():frame_end])
+                        crc = int(frame_header.group(6), 16)
+                        if (zlib.crc32(payload) & 0xffffffff) == crc:
+                            window = window_nums[batch_frame_index]
+                            frame_dir = os.path.join(args.out, f'window_{window:02d}')
+                            os.makedirs(frame_dir, exist_ok=True)
+                            frame_path = os.path.join(
+                                frame_dir, f'{frame_header.group(1).decode()}.jpg'
+                            )
+                            temporary_path = frame_path + '.tmp'
+                            with open(temporary_path, 'wb') as frame_file:
+                                frame_file.write(payload)
+                            os.replace(temporary_path, frame_path)
+                    batch_frame_pos = frame_end
+                    batch_frame_index += 1
+            prompts_seen = buf.count(WINDOW_NUM_PROMPT)
+            if windows_sent < len(window_nums) and prompts_seen > windows_sent:
+                window_num = window_nums[windows_sent]
+                s.write(f'W{window_num}\n'.encode('ascii'))
+                windows_sent += 1
+                print(f'--- sent window command W{window_num} '
+                      f'({windows_sent}/{len(window_nums)}) ---')
             if args.interactive:
                 if echo_skip:
                     have = min(echo_skip, len(buf) - echo_pos)
@@ -341,7 +388,13 @@ def main():
                     echo_pos, echo_skip = echo_console(buf, echo_pos)
             # Both examples announce when they are finished, so a --seconds
             # guessed on the high side costs nothing.
-            if DONE_MARK in d or DONE_MARK in buf[-len(d) - 32:]:
+            if args.windows is not None:
+                done_count = buf.count(DONE_MARK)
+                if done_count >= len(window_nums):
+                    print(f'--- board completed {done_count} capture(s) '
+                          f'after {time.time() - t0:.1f}s ---')
+                    break
+            elif DONE_MARK in d or DONE_MARK in buf[-len(d) - 32:]:
                 print(f'--- board reported done after {time.time() - t0:.1f}s ---')
                 break
             # One queued keystroke per prompt. Counting prompts rather than
@@ -360,6 +413,7 @@ def main():
     s.close()
 
     images, notes, pos = [], [], 0
+    frame_index = 0
     while True:
         m = HDR.search(buf, pos)
         if not m:
@@ -372,11 +426,15 @@ def main():
         payload = bytes(buf[start:start + ln])
         got = zlib.crc32(payload) & 0xffffffff
         ok = len(payload) == ln and got == crc
+        frame_out = args.out
+        if args.windows is not None and frame_index < len(window_nums):
+            frame_out = os.path.join(args.out, f'window_{window_nums[frame_index]:02d}')
+            os.makedirs(frame_out, exist_ok=True)
         if fmt == 'jpeg':
-            path = os.path.join(args.out, f'{name}.jpg')
+            path = os.path.join(frame_out, f'{name}.jpg')
             open(path if ok else path + '.bad', 'wb').write(payload)
         elif fmt == 'h264':
-            path = os.path.join(args.out, f'{name}.h264')
+            path = os.path.join(frame_out, f'{name}.h264')
             if ok:
                 # Only the log ahead of the header, never the payload: the
                 # frame table is printed before the clip, and scanning binary
@@ -387,13 +445,14 @@ def main():
                 # and its length says where the transfer came apart.
                 open(path + '.bad', 'wb').write(payload)
         else:
-            path = os.path.join(args.out, f'{name}.bmp')
+            path = os.path.join(frame_out, f'{name}.bmp')
             if ok:
                 rgb565_to_bmp(payload, w, h, path)
             if args.keep_raw or not ok:
-                open(os.path.join(args.out, f'{name}.raw'), 'wb').write(payload)
+                open(os.path.join(frame_out, f'{name}.raw'), 'wb').write(payload)
         images.append((name, fmt, w, h, ln, len(payload), crc, got, ok, path))
         pos = start + ln
+        frame_index += 1
 
     # Log text is everything outside the frame payloads.
     text, pos = bytearray(), 0
@@ -417,6 +476,8 @@ def main():
     for line in log.splitlines()[-15:]:
         if not line.startswith('VIDFRAME'):
             print(line)
+    if args.windows is not None and len(images) != len(window_nums):
+        sys.exit(f'expected {len(window_nums)} frames, received {len(images)}')
 
 
 if __name__ == '__main__':

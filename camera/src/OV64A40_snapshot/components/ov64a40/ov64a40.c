@@ -494,20 +494,29 @@ static esp_err_t ov64a40_set_readout_window(esp_cam_sensor_device_t *dev, uint16
     uint32_t x = x_increment * WINDOW_WIDTH;
     uint32_t y = y_increment * WINDOW_HEIGHT;
 
-    esp_err_t ret;
-    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL2, OV64A40_HI(y));
+    esp_err_t ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL2, OV64A40_HI(y));
+    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set window y high failed");
     ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL3, OV64A40_LO(y));
-    
-    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL6, OV64A40_HI(WINDOW_WIDTH + 16 * 2 + y - 1));
-    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL7, OV64A40_LO(WINDOW_WIDTH + 16 * 2 + y- 1));
+    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set window y low failed");
+
+    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL6,
+                        OV64A40_HI(WINDOW_WIDTH + 16 * 2 + y - 1));
+    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set window end high failed");
+    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL7,
+                        OV64A40_LO(WINDOW_WIDTH + 16 * 2 + y - 1));
+    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set window end low failed");
 
     /* ISP windowing offsets */
     ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL10, OV64A40_HI(x + 17));
+    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set window x high failed");
     ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL11, OV64A40_LO(x + 17));
+    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set window x low failed");
 
     // don't change those
     ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL12, OV64A40_HI(16));
+    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set window offset high failed");
     ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL13, OV64A40_LO(16));
+    ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set window offset low failed");
 
     return ret;
 }

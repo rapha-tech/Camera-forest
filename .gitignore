@@ -6,3 +6,7 @@
 build/
 managed_components/
 sdkconfig.old
+
+
+# Camera
+ov64a40_mosaic/

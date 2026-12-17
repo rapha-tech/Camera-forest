@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture and assemble the OV64A40's 56 windows into a live 8x7 mosaic."""
+"""Capture and assemble the OV64A40's 56 windows into an 8x7 mosaic."""
 import argparse
 from datetime import datetime
 from pathlib import Path
@@ -100,58 +100,71 @@ class MosaicCapture:
                 text=f'{number:02d}', fill='white', tags=(tag,),
             )
 
+    def _tile_image(self, number):
+        tile_dir = self.run_dir / f'window_{number:02d}'
+        images = sorted(tile_dir.glob('*.jpg'))
+        if len(images) != 1:
+            raise RuntimeError(
+                f'Window {number} produced {len(images)} JPEG files; expected one. '
+                f'Check {self.run_dir / "log.txt"}.'
+            )
+        with Image.open(images[0]) as image:
+            if image.size != (TILE_WIDTH, TILE_HEIGHT):
+                raise RuntimeError(
+                    f'Window {number} is {image.width}×{image.height}; '
+                    f'expected {TILE_WIDTH}×{TILE_HEIGHT}.'
+                )
+        return images[0]
+
     def _capture_worker(self):
         try:
             self.out_dir.mkdir(parents=True, exist_ok=True)
+            self.events.put(('status', 'Capturing all 56 windows in one ESP32 session...'))
+            self.run_dir.mkdir(parents=True, exist_ok=True)
+            command = [
+                sys.executable,
+                str(self.capture_script),
+                '--port', self.args.port,
+                '--baud', str(self.args.baud),
+                '--seconds', str(self.args.seconds),
+                '--windows', ','.join(str(number) for number in range(WINDOW_COUNT)),
+                '--out', str(self.run_dir),
+            ]
+            if self.args.flash:
+                command.append('--flash')
+
+            process = subprocess.Popen(command, cwd=self.capture_script.parent)
+            with self.process_lock:
+                self.active_process = process
+            loaded = set()
+            try:
+                while process.poll() is None:
+                    for number in range(WINDOW_COUNT):
+                        if number not in loaded:
+                            tile_dir = self.run_dir / f'window_{number:02d}'
+                            if list(tile_dir.glob('*.jpg')):
+                                image_path = self._tile_image(number)
+                                self.events.put(('tile', number, str(image_path)))
+                                loaded.add(number)
+                    if self.stop_event.wait(0.1):
+                        process.terminate()
+                        process.wait()
+                        return
+                if process.returncode:
+                    raise RuntimeError(
+                        f'Window sequence exited with status {process.returncode}; '
+                        f'check {self.run_dir / "log.txt"}.'
+                    )
+            finally:
+                with self.process_lock:
+                    self.active_process = None
+
             for number in range(WINDOW_COUNT):
                 if self.stop_event.is_set():
                     return
-
-                self.events.put(('status', f'Capturing window {number + 1}/{WINDOW_COUNT} (#{number})...'))
-                tile_dir = self.run_dir / f'window_{number:02d}'
-                tile_dir.mkdir(parents=True, exist_ok=True)
-                command = [
-                    sys.executable,
-                    str(self.capture_script),
-                    '--port', self.args.port,
-                    '--baud', str(self.args.baud),
-                    '--seconds', str(self.args.seconds),
-                    '--window-num', str(number),
-                    '--out', str(tile_dir),
-                ]
-                if self.args.flash and number == 0:
-                    command.append('--flash')
-
-                process = subprocess.Popen(command, cwd=self.capture_script.parent)
-                with self.process_lock:
-                    self.active_process = process
-                try:
-                    while process.poll() is None:
-                        if self.stop_event.wait(0.1):
-                            process.terminate()
-                            process.wait()
-                            return
-                    if process.returncode:
-                        raise RuntimeError(
-                            f'Capture for window {number} exited with status {process.returncode}'
-                        )
-                finally:
-                    with self.process_lock:
-                        self.active_process = None
-
-                images = sorted(tile_dir.glob('*.jpg'))
-                if len(images) != 1:
-                    raise RuntimeError(
-                        f'Window {number} produced {len(images)} JPEG files; expected one. '
-                        f'Check {tile_dir / "log.txt"}.'
-                    )
-                with Image.open(images[0]) as image:
-                    if image.size != (TILE_WIDTH, TILE_HEIGHT):
-                        raise RuntimeError(
-                            f'Window {number} is {image.width}×{image.height}; '
-                            f'expected {TILE_WIDTH}×{TILE_HEIGHT}.'
-                        )
-                self.events.put(('tile', number, str(images[0])))
+                if number not in loaded:
+                    image_path = self._tile_image(number)
+                    self.events.put(('tile', number, str(image_path)))
 
             self.events.put(('done',))
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:

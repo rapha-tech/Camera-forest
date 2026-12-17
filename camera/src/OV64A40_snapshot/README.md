@@ -11,12 +11,18 @@ idf.py set-target esp32p4
 ```
 
 The JPEG lands in `shot/ov64a40.jpg`. `capture.py` owns the serial port for
-the whole run — flashing, resetting, and reading the framed payload back out —
-so close any other monitor first or esptool fails with `Access is denied`.
+the whole run — flashing, resetting once, and reading the framed payload back
+out — so close any other monitor first or esptool fails with `Access is denied`.
 Choose a sensor window with `python capture.py --window-num 12`; valid window
 numbers are 0-55, and the default is 6. The number is sent over USB Serial/JTAG
 when the board prompts, so use that interface's port (for example,
 `/dev/ttyACM0` on Linux).
+
+Capture multiple windows in sequence without rebooting between them with
+`python capture.py --windows 0,1,2,3`. The firmware prompts for each window
+after the previous capture has been transferred. The camera stream and buffers
+stay active for the whole sequence; only the sensor window control changes
+between captures.
 
 Capture and assemble the complete 8×7 window mosaic with:
 
@@ -25,7 +31,9 @@ python capture_mosaic.py --port /dev/ttyACM0 --flash
 ```
 
 `--flash` flashes once before the first tile; omit it if the current firmware
-is already flashed. A Tk canvas fills in as each 1156×992 tile arrives. The
+is already flashed. All tiles are captured over one serial session, with no
+ESP32 reboot or stream stop/start between windows. A Tk canvas fills in with
+each 1156×992 tile. The
 full-resolution PNG is saved to `../captures/ov64a40_mosaic/ov64a40_mosaic.png`
 by default, alongside the individual tile captures. Pillow is required
 (`python -m pip install pillow`).

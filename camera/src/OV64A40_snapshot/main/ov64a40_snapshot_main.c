@@ -72,17 +72,17 @@
  * Warm-up time before selecting the keeper frame. Fixed imaging controls are
  * applied independently of this delay.
  */
-#define AIM_SECONDS         1
+#define AIM_SECONDS         2
 
 /*
  * Shared manual settings for every mosaic tile. Exposure is in sensor lines,
  * sensor gain is the driver's menu index, and ISP white-balance gains are
  * multipliers (1.0 is neutral).
  */
-#define FIXED_EXPOSURE_LINES 1200
+#define FIXED_EXPOSURE_LINES 1191
 #define FIXED_GAIN_INDEX     9
-#define FIXED_RED_GAIN       1.5f
-#define FIXED_BLUE_GAIN      1.5f
+#define FIXED_RED_GAIN       1.8f
+#define FIXED_BLUE_GAIN      1.8f
 
 /*
  * Where captured frames go.
@@ -404,8 +404,9 @@ static esp_err_t serial_send_jpeg(const char *name, const uint8_t *rgb565, uint3
 static uint8_t *s_stage = NULL;
 
 static const uint8_t *stage_frame(int fd, struct v4l2_buffer *buf, uint32_t w, uint32_t h,
-                                  uint8_t **buffer)
+                                  uint8_t **buffer, bool *buffer_requeued)
 {
+    *buffer_requeued = false;
     size_t len = (size_t)w * h * 2;
     if (!s_stage) {
         s_stage = heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -415,7 +416,12 @@ static const uint8_t *stage_frame(int fd, struct v4l2_buffer *buf, uint32_t w, u
         return buffer[buf->index];
     }
     memcpy(s_stage, buffer[buf->index], len);
-    ioctl(fd, VIDIOC_QBUF, buf);   /* hand the capture buffer straight back */
+    if (ioctl(fd, VIDIOC_QBUF, buf) == 0) {
+        *buffer_requeued = true;
+    } else {
+        ESP_LOGE(TAG, "requeueing staged frame buffer %u failed: errno=%d",
+                 buf->index, errno);
+    }
     return s_stage;
 }
 
@@ -504,165 +510,210 @@ static uint32_t frame_luma(const uint8_t *rgb565, uint32_t w, uint32_t h)
     return cnt ? (uint32_t)(sum / cnt) : 0;
 }
 
-void app_main(void)
-{
-    bool capture_succeeded = false;
-    int window_num;
-    ESP_LOGI(TAG, "OV64A40 snapshot");
+typedef struct {
+    int fd;
+    int isp_fd;
+    int type;
+    uint32_t width;
+    uint32_t height;
+    uint8_t *buffer[BUFFER_COUNT];
+    uint32_t buffer_len[BUFFER_COUNT];
+    bool video_initialized;
+    bool buffers_requested;
+    bool streaming;
+} camera_session_t;
 
-    if (!read_window_num(&window_num)) {
-        ESP_LOGI(TAG, "==== done — invalid window number ====");
-        return;
+static void camera_session_deinit(camera_session_t *camera)
+{
+    if (camera->streaming) {
+        ioctl(camera->fd, VIDIOC_STREAMOFF, &camera->type);
+        camera->streaming = false;
     }
-    ESP_LOGI(TAG, "using sensor window %d", window_num);
+    for (int i = 0; i < BUFFER_COUNT; i++) {
+        if (camera->buffer[i] != NULL) {
+            munmap(camera->buffer[i], camera->buffer_len[i]);
+            camera->buffer[i] = NULL;
+        }
+    }
+    if (camera->buffers_requested) {
+        struct v4l2_requestbuffers req = {
+            .count = 0,
+            .type = camera->type,
+            .memory = V4L2_MEMORY_MMAP,
+        };
+        if (ioctl(camera->fd, VIDIOC_REQBUFS, &req) != 0) {
+            ESP_LOGE(TAG, "releasing capture buffers failed: errno=%d", errno);
+        }
+        camera->buffers_requested = false;
+    }
+    if (camera->isp_fd >= 0) {
+        close(camera->isp_fd);
+        camera->isp_fd = -1;
+    }
+    if (camera->fd >= 0) {
+        close(camera->fd);
+        camera->fd = -1;
+    }
+    if (camera->video_initialized) {
+        esp_video_deinit();
+        camera->video_initialized = false;
+    }
+#if IMAGE_OUT_SD
+    esp_vfs_fat_sdcard_unmount(SD_MOUNT_POINT, s_card);
+    if (s_pwr_handle) {
+        sd_pwr_ctrl_del_on_chip_ldo(s_pwr_handle);
+        s_pwr_handle = NULL;
+    }
+#endif
+}
+
+static bool camera_session_init(camera_session_t *camera)
+{
+    *camera = (camera_session_t) {
+        .fd = -1,
+        .isp_fd = -1,
+        .type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+    };
 
 #if IMAGE_OUT_SD
     if (sd_mount() != ESP_OK) {
-        return;
+        ESP_LOGE(TAG, "SD setup failed");
+        return false;
     }
 #endif
     if (esp_video_init(&cam_config) != ESP_OK) {
         ESP_LOGE(TAG, "esp_video_init failed");
-        return;
+        goto fail;
     }
+    camera->video_initialized = true;
 
-    int fd = open(CAM_DEV_PATH, O_RDONLY);
-    if (fd < 0) { ESP_LOGE(TAG, "open %s failed", CAM_DEV_PATH); return; }
-    int isp_fd = open(ESP_VIDEO_ISP1_DEVICE_NAME, O_RDWR);
-    if (isp_fd < 0) {
+    camera->fd = open(CAM_DEV_PATH, O_RDONLY);
+    if (camera->fd < 0) {
+        ESP_LOGE(TAG, "open %s failed", CAM_DEV_PATH);
+        goto fail;
+    }
+    camera->isp_fd = open(ESP_VIDEO_ISP1_DEVICE_NAME, O_RDWR);
+    if (camera->isp_fd < 0) {
         ESP_LOGE(TAG, "open %s failed: errno=%d", ESP_VIDEO_ISP1_DEVICE_NAME, errno);
-        close(fd);
-        esp_video_deinit();
-        return;
+        goto fail;
     }
     struct timeval dqbuf_timeout = { .tv_sec = FRAME_WAIT_MS / 1000 };
-    if (ioctl(fd, VIDIOC_S_DQBUF_TIMEOUT, &dqbuf_timeout) != 0) {
+    if (ioctl(camera->fd, VIDIOC_S_DQBUF_TIMEOUT, &dqbuf_timeout) != 0) {
         ESP_LOGE(TAG, "setting frame wait timeout failed: errno=%d", errno);
-        close(isp_fd);
-        close(fd);
-        esp_video_deinit();
-        return;
+        goto fail;
     }
 
     /*
-     * Flip the sensor, to check that the Bayer phase reported to the ISP
-     * follows it. Build-time rather than a console key because this example has
-     * no prompt: rebuild with FLIP_H / FLIP_V set and compare the frames.
-     *
-     * Applied here, straight after open() and before any format work. esp_video
-     * latches the sensor's Bayer phase inside update_format_config(), which runs
-     * at open and again on VIDIOC_S_SENSOR_FMT - never at STREAMON, and never
-     * when a control is set. A flip set after the format has been negotiated
-     * reaches the sensor but not the ISP, and the frame comes back demosaiced on
-     * the unflipped phase: red and blue swapped, greens zippering.
+     * Flip the sensor before format negotiation so esp_video latches the
+     * matching Bayer phase in the ISP.
      */
     if (FLIP_H || FLIP_V) {
         struct v4l2_ext_control c = { .id = V4L2_CID_HFLIP, .value = FLIP_H };
-        struct v4l2_ext_controls cs = { .ctrl_class = V4L2_CTRL_CLASS_USER, .count = 1, .controls = &c };
-        bool ok = (ioctl(fd, VIDIOC_S_EXT_CTRLS, &cs) == 0);
+        struct v4l2_ext_controls cs = {
+            .ctrl_class = V4L2_CTRL_CLASS_USER, .count = 1, .controls = &c,
+        };
+        bool ok = ioctl(camera->fd, VIDIOC_S_EXT_CTRLS, &cs) == 0;
         c.id = V4L2_CID_VFLIP;
         c.value = FLIP_V;
-        ok = (ioctl(fd, VIDIOC_S_EXT_CTRLS, &cs) == 0) && ok;
+        ok = (ioctl(camera->fd, VIDIOC_S_EXT_CTRLS, &cs) == 0) && ok;
 
-        /*
-         * Re-set the sensor format to the one already in force. It looks like a
-         * no-op and is not: VIDIOC_S_SENSOR_FMT is what makes esp_video re-run
-         * update_format_config() and pick up the Bayer phase the flip just
-         * changed. Without it the sensor is mirrored and the ISP is not, which
-         * is a much worse picture than either on its own.
-         *
-         * Unlike the IMX708 example there is no mode table to pick from here -
-         * this example never changes mode - so the current format is read back
-         * and handed straight back in.
-         */
         esp_cam_sensor_format_t cur = {0};
-        if (ok && ioctl(fd, VIDIOC_G_SENSOR_FMT, &cur) == 0) {
-            ok = (ioctl(fd, VIDIOC_S_SENSOR_FMT, &cur) == 0);
+        if (ok && ioctl(camera->fd, VIDIOC_G_SENSOR_FMT, &cur) == 0) {
+            ok = ioctl(camera->fd, VIDIOC_S_SENSOR_FMT, &cur) == 0;
         } else {
             ok = false;
         }
-        ESP_LOGI(TAG, "flip: hmirror=%d vflip=%d%s", FLIP_H, FLIP_V, ok ? "" : " (FAILED)");
+        ESP_LOGI(TAG, "flip: hmirror=%d vflip=%d%s", FLIP_H, FLIP_V,
+                 ok ? "" : " (FAILED)");
     } else {
         ESP_LOGI(TAG, "flip: hmirror=0 vflip=0");
     }
 
-    const int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    struct v4l2_format fmt = { .type = type };
-    ioctl(fd, VIDIOC_G_FMT, &fmt);
-    uint32_t w = fmt.fmt.pix.width, h = fmt.fmt.pix.height;
+    struct v4l2_format fmt = { .type = camera->type };
+    if (ioctl(camera->fd, VIDIOC_G_FMT, &fmt) != 0) {
+        ESP_LOGE(TAG, "reading camera format failed: errno=%d", errno);
+        goto fail;
+    }
+    camera->width = fmt.fmt.pix.width;
+    camera->height = fmt.fmt.pix.height;
     uint32_t fourcc = fmt.fmt.pix.pixelformat;
     ESP_LOGI(TAG, "format %" PRIu32 "x%" PRIu32 " fourcc=%c%c%c%c (0x%08" PRIx32 ")",
-             w, h, (char)(fourcc & 0xff), (char)((fourcc >> 8) & 0xff),
-             (char)((fourcc >> 16) & 0xff), (char)((fourcc >> 24) & 0xff), fourcc);
+             camera->width, camera->height, (char)(fourcc & 0xff),
+             (char)((fourcc >> 8) & 0xff), (char)((fourcc >> 16) & 0xff),
+             (char)((fourcc >> 24) & 0xff), fourcc);
     if (fourcc != V4L2_PIX_FMT_RGB565) {
         ESP_LOGE(TAG, "expected RGB565 from the ISP - the frame below will be garbage");
     }
 
-    uint8_t *buffer[BUFFER_COUNT] = {0};
-#if POISON_BUFFERS
-    uint32_t buf_len[BUFFER_COUNT] = {0};
-#endif
-    struct v4l2_requestbuffers req = { .count = BUFFER_COUNT, .type = type, .memory = V4L2_MEMORY_MMAP };
-    ioctl(fd, VIDIOC_REQBUFS, &req);
+    struct v4l2_requestbuffers req = {
+        .count = BUFFER_COUNT,
+        .type = camera->type,
+        .memory = V4L2_MEMORY_MMAP,
+    };
+    if (ioctl(camera->fd, VIDIOC_REQBUFS, &req) != 0) {
+        ESP_LOGE(TAG, "requesting capture buffers failed: errno=%d", errno);
+        goto fail;
+    }
+    camera->buffers_requested = true;
     for (int i = 0; i < BUFFER_COUNT; i++) {
-        struct v4l2_buffer b = { .type = type, .memory = V4L2_MEMORY_MMAP, .index = i };
-        ioctl(fd, VIDIOC_QUERYBUF, &b);
-        buffer[i] = mmap(NULL, b.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, b.m.offset);
+        struct v4l2_buffer b = {
+            .type = camera->type,
+            .memory = V4L2_MEMORY_MMAP,
+            .index = i,
+        };
+        if (ioctl(camera->fd, VIDIOC_QUERYBUF, &b) != 0) {
+            ESP_LOGE(TAG, "querying capture buffer %d failed: errno=%d", i, errno);
+            goto fail;
+        }
+        camera->buffer[i] = mmap(NULL, b.length, PROT_READ | PROT_WRITE,
+                                 MAP_SHARED, camera->fd, b.m.offset);
+        if (camera->buffer[i] == NULL) {
+            ESP_LOGE(TAG, "mapping capture buffer %d failed", i);
+            goto fail;
+        }
+        camera->buffer_len[i] = b.length;
 #if POISON_BUFFERS
-        buf_len[i] = b.length;
-        /*
-         * The buffer lives in PSRAM, so this memset lands in L2 and its tail
-         * stays dirty there. Left alone, those dirty lines shadow - and on
-         * eviction overwrite - what the DMA later writes, eating the bottom of
-         * the frame in cache-line-sized holes. Push it out before streaming.
-         */
-        memset(buffer[i], POISON_BYTE, b.length);
-        ESP_ERROR_CHECK(esp_cache_msync(buffer[i], b.length,
+        memset(camera->buffer[i], POISON_BYTE, b.length);
+        ESP_ERROR_CHECK(esp_cache_msync(camera->buffer[i], b.length,
                                         ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED));
 #endif
-        if (ioctl(fd, VIDIOC_QBUF, &b) != 0) {
+        if (ioctl(camera->fd, VIDIOC_QBUF, &b) != 0) {
             ESP_LOGE(TAG, "queueing capture buffer %d failed: errno=%d", i, errno);
-            goto done;
+            goto fail;
         }
     }
 
-#if TEST_PATTERN
-    {
-        struct v4l2_ext_control c = { .id = V4L2_CID_TEST_PATTERN, .value = 1};
-        struct v4l2_ext_controls cs = { .ctrl_class = V4L2_CTRL_CLASS_IMAGE_PROC, .count = 1, .controls = &c };
-        if (ioctl(fd, VIDIOC_S_EXT_CTRLS, &cs) != 0) {
-            ESP_LOGW(TAG, "test pattern not accepted - capturing the live scene instead");
-        } else {
-            ESP_LOGW(TAG, "SENSOR TEST PATTERN TYPE1 ON - output is not a photo");
-        }
-    }
-#else
-    {
-        struct v4l2_ext_control c = { .id = V4L2_CID_TEST_PATTERN, .value = 2 + window_num };
-        struct v4l2_ext_controls cs = { .ctrl_class = V4L2_CTRL_CLASS_IMAGE_PROC, .count = 1, .controls = &c };
-        if (ioctl(fd, VIDIOC_S_EXT_CTRLS, &cs) != 0) {
-            ESP_LOGE(TAG, "selecting window %d failed: errno=%d", window_num, errno);
-            goto done;
-        } else {
-            ESP_LOGI(TAG, "selected sensor window %d", window_num);
-        }
-    }
-#endif
-
-    if (ioctl(fd, VIDIOC_STREAMON, &type) != 0) {
+    if (ioctl(camera->fd, VIDIOC_STREAMON, &camera->type) != 0) {
         ESP_LOGE(TAG, "starting camera stream failed: errno=%d", errno);
-        goto done;
+        goto fail;
     }
-    if (!apply_fixed_controls(fd, isp_fd)) {
-        goto done;
+    camera->streaming = true;
+    if (!apply_fixed_controls(camera->fd, camera->isp_fd)) {
+        goto fail;
     }
 
 #if CONFIG_ESP_VIDEO_DISABLE_ISP_ERROR_INTERRUPT
     isp_ll_enable_intr(ISP_LL_GET_HW(0), ISP_LL_EVENT_ERROR_MASK, false);
     ESP_LOGW(TAG, "ISP error IRQs masked; FIFO overflow still indicates a capture-path problem");
 #endif
+    return true;
 
-    struct v4l2_buffer buf;
+fail:
+    camera_session_deinit(camera);
+    return false;
+}
+
+static bool capture_window(camera_session_t *camera, int window_num)
+{
+    bool capture_succeeded = false;
+    bool keeper_requeued = false;
+    bool keeper_dequeued = false;
+    struct v4l2_buffer buf = {0};
+    int fd = camera->fd;
+    ESP_LOGI(TAG, "using sensor window %d", window_num);
+
+    const uint32_t w = camera->width;
+    const uint32_t h = camera->height;
 
     ESP_LOGI(TAG, "warming up for %d s...", AIM_SECONDS);
     ESP_LOGI(TAG, "   t (ms) | luma | exp | gain_idx");
@@ -676,49 +727,80 @@ void app_main(void)
     uint32_t luma_prev = UINT32_MAX;
     int exp_prev = -2, gain_prev = -2;   /* -1 is "no such control", so start outside it */
     uint32_t frames_seen = 0;
-    do {
-        buf = (struct v4l2_buffer){ .type = type, .memory = V4L2_MEMORY_MMAP };
-        if (ioctl(fd, VIDIOC_DQBUF, &buf) != 0) {
-            ESP_LOGE(TAG, "DQBUF failed or timed out after %" PRIu32 " frame(s): errno=%d",
-                     frames_seen, errno);
-            goto done;
-        }
+    buf = (struct v4l2_buffer){ .type = camera->type, .memory = V4L2_MEMORY_MMAP };
+    if (ioctl(fd, VIDIOC_DQBUF, &buf) != 0) {
+        ESP_LOGE(TAG, "DQBUF failed or timed out after %" PRIu32 " frame(s): errno=%d",
+                 frames_seen, errno);
+        goto capture_done;
+    }
 
-        frames_seen++;
-        uint32_t luma = frame_luma(buffer[buf.index], w, h);
-        /*
-         * Luma can vary with each crop; sensor controls should not.
-         */
-        int exp = ctrl_get(fd, V4L2_CID_EXPOSURE);
-        int gidx = ctrl_get(fd, V4L2_CID_GAIN);
-        if (frames_seen == 1 || frames_seen % 30 == 0
-                || luma > luma_prev + 1 || luma + 1 < luma_prev
-                || exp != exp_prev || gidx != gain_prev) {
-            ESP_LOGI(TAG, "   %6" PRIu32 " | %4" PRIu32 " | %4d | %d",
-                     esp_log_timestamp() - t_start, luma, exp, gidx);
-            luma_prev = luma;
-            exp_prev = exp;
-            gain_prev = gidx;
-        }
+    if (ioctl(fd, VIDIOC_QBUF, &buf) != 0) {
+        ESP_LOGE(TAG, "requeueing frame buffer %u failed: errno=%d", buf.index, errno);
+        goto capture_done;
+    }
 
-        if (esp_log_timestamp() < t_end) {
-            if (ioctl(fd, VIDIOC_QBUF, &buf) != 0) {
-                ESP_LOGE(TAG, "requeueing frame buffer %u failed: errno=%d", buf.index, errno);
-                goto done;
-            }
+    if (ioctl(fd, VIDIOC_DQBUF, &buf) != 0) {
+        ESP_LOGE(TAG, "DQBUF failed or timed out after %" PRIu32 " frame(s): errno=%d",
+                 frames_seen, errno);
+        goto capture_done;
+    }
+
+    ESP_LOGI(TAG, "selecting window %d", window_num);
+#if TEST_PATTERN
+    {
+        struct v4l2_ext_control c = { .id = V4L2_CID_TEST_PATTERN, .value = 1};
+        struct v4l2_ext_controls cs = { .ctrl_class = V4L2_CTRL_CLASS_IMAGE_PROC, .count = 1, .controls = &c };
+        if (ioctl(fd, VIDIOC_S_EXT_CTRLS, &cs) != 0) {
+            ESP_LOGW(TAG, "test pattern not accepted - capturing the live scene instead");
+        } else {
+            ESP_LOGW(TAG, "SENSOR TEST PATTERN TYPE1 ON - output is not a photo");
         }
-    } while (frames_seen < 2);
+    }
+#else
+    {
+        // prepare for the next window
+        window_num++;
+        if(window_num == 56)
+            window_num = 0;
+
+        struct v4l2_ext_control c = { .id = V4L2_CID_TEST_PATTERN, .value = 2 + window_num};
+        struct v4l2_ext_controls cs = { .ctrl_class = V4L2_CTRL_CLASS_IMAGE_PROC, .count = 1, .controls = &c };
+        if (ioctl(fd, VIDIOC_S_EXT_CTRLS, &cs) != 0) {
+            ESP_LOGE(TAG, "selecting window %d failed: errno=%d", window_num, errno);
+            ESP_LOGW(TAG, "==== done — window selection failed ====");
+            return false;
+        } else {
+            ESP_LOGI(TAG, "selected sensor window %d", window_num);
+        }
+    }
+#endif
+
+    uint32_t luma = frame_luma(camera->buffer[buf.index], w, h);
+    /*
+     * Luma can vary with each crop; sensor controls should not.
+     */
+    int exp = ctrl_get(fd, V4L2_CID_EXPOSURE);
+    int gidx = ctrl_get(fd, V4L2_CID_GAIN);
+    if (frames_seen == 1 || frames_seen % 30 == 0
+            || luma > luma_prev + 1 || luma + 1 < luma_prev
+            || exp != exp_prev || gidx != gain_prev) {
+        ESP_LOGI(TAG, "   %6" PRIu32 " | %4" PRIu32 " | %4d | %d",
+                 esp_log_timestamp() - t_start, luma, exp, gidx);
+        luma_prev = luma;
+        exp_prev = exp;
+        gain_prev = gidx;
+    }
 
     ESP_LOGI(TAG, "captured frame: bytesused=%" PRIu32 " (expected %" PRIu32 ")",
              buf.bytesused, w * h * 2);
     ESP_LOGI(TAG, "keeper frame luma=%" PRIu32 ", exposure=%d lines, gain index=%d",
-             frame_luma(buffer[buf.index], w, h),
+             frame_luma(camera->buffer[buf.index], w, h),
              ctrl_get(fd, V4L2_CID_EXPOSURE), ctrl_get(fd, V4L2_CID_GAIN));
 
 #if POISON_BUFFERS
     {
-        const uint8_t *p = buffer[buf.index];
-        uint32_t n = buf_len[buf.index], untouched = 0;
+        const uint8_t *p = camera->buffer[buf.index];
+        uint32_t n = camera->buffer_len[buf.index], untouched = 0;
         for (uint32_t i = 0; i < n; i++) {
             if (p[i] == POISON_BYTE) {
                 untouched++;
@@ -732,19 +814,20 @@ void app_main(void)
     }
 #endif
     {
-        const uint8_t *frame = stage_frame(fd, &buf, w, h, buffer);
+        const uint8_t *frame = stage_frame(fd, &buf, w, h, camera->buffer,
+                                           &keeper_requeued);
 #if IMAGE_OUT_SERIAL
         esp_err_t send_ret = serial_send_jpeg("ov64a40" FLIP_SUFFIX, frame, w, h);
         if (send_ret != ESP_OK) {
             ESP_LOGE(TAG, "serial image transfer failed: %s", esp_err_to_name(send_ret));
-            goto done;
+            goto capture_done;
         }
 #endif
 #if IMAGE_OUT_SD
         esp_err_t save_ret = save_bmp565(OUT_PATH, frame, w, h);
         if (save_ret != ESP_OK) {
             ESP_LOGE(TAG, "saving BMP failed: %s", esp_err_to_name(save_ret));
-            goto done;
+            goto capture_done;
         }
 #else
         (void)frame;
@@ -752,15 +835,13 @@ void app_main(void)
         capture_succeeded = true;
     }
 
-done:
-    ioctl(fd, VIDIOC_STREAMOFF, &type);
-    close(isp_fd);
-    close(fd);
-    esp_video_deinit();
-#if IMAGE_OUT_SD
-    esp_vfs_fat_sdcard_unmount(SD_MOUNT_POINT, s_card);
-    if (s_pwr_handle) { sd_pwr_ctrl_del_on_chip_ldo(s_pwr_handle); }
-#endif
+capture_done:
+    if (keeper_dequeued && !keeper_requeued
+            && ioctl(fd, VIDIOC_QBUF, &buf) != 0) {
+        ESP_LOGE(TAG, "requeueing keeper frame buffer %u failed: errno=%d",
+                 buf.index, errno);
+        capture_succeeded = false;
+    }
     if (capture_succeeded) {
 #if IMAGE_OUT_SD
         ESP_LOGI(TAG, "==== done — remove the SD card and open ov64a40.bmp on your PC ====");
@@ -768,6 +849,25 @@ done:
         ESP_LOGI(TAG, "==== done — frame sent over serial, no card needed ====");
 #endif
     } else {
-        ESP_LOGW(TAG, "==== capture ended without a saved or transmitted frame ====");
+        ESP_LOGW(TAG, "==== done — capture ended without a saved or transmitted frame ====");
+    }
+    return capture_succeeded;
+}
+
+void app_main(void)
+{
+    ESP_LOGI(TAG, "OV64A40 snapshot");
+    camera_session_t camera;
+    if (!camera_session_init(&camera)) {
+        ESP_LOGE(TAG, "camera session initialization failed");
+        return;
+    }
+    for (;;) {
+        int window_num;
+        if (!read_window_num(&window_num)) {
+            ESP_LOGI(TAG, "==== done — invalid window number ====");
+            continue;
+        }
+        capture_window(&camera, window_num);
     }
 }
