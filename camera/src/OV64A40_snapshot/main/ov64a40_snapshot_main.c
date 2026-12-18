@@ -5,13 +5,12 @@
  *
  * OV64A40 single-frame snapshot for the Waveshare ESP32-P4-WIFI6.
  *
- * Streams the OV64A40 camera module, applies fixed exposure, sensor gain, and
- * white-balance gains, then keeps one frame and ships it down the console UART
- * as a JPEG. tools/capture.py at the repo root receives it and writes the .jpg.
+ * Captures a fixed-control sensor window or auto-exposed full-resolution frame,
+ * then ships the JPEG down the console UART. tools/capture.py receives it.
  *
  * This is the IMX708 snapshot example with the autofocus removed - the v2
  * module is fixed-focus and has no VCM on the bus. Fixed imaging controls keep
- * the separate tile captures consistent.
+ * the separate tile captures consistent; full-resolution mode uses ISP AE/AWB.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +31,7 @@
 #include "esp_video_init.h"
 #include "esp_video_device.h"
 #include "esp_video_isp_ioctl.h"
+#include "esp_video_isp_pipeline.h"
 #include "esp_video_ioctl.h"
 #include "esp_cam_sensor_types.h"
 
@@ -50,7 +50,7 @@
 #define CAM_SCCB_I2C_PORT   0
 #define CAM_SCCB_SCL_PIN    8
 #define CAM_SCCB_SDA_PIN    7
-#define CAM_SCCB_FREQ_HZ    100000
+#define CAM_SCCB_FREQ_HZ    400000
 /* The Pi 15-pin CSI connector routes neither to the host; the sensor free-runs
    on its own oscillator, so there is no XCLK for us to drive either. */
 #define CAM_RESET_PIN       (-1)
@@ -69,16 +69,18 @@
 #define OUT_PATH            SD_MOUNT_POINT "/ov64a40.bmp"
 
 /*
- * Shared manual settings for every mosaic tile. Exposure is in sensor lines,
+ * Manual mosaic settings. Exposure is in sensor lines,
  * sensor gain is the driver's menu index, and ISP white-balance gains are
  * multipliers (1.0 is neutral).
  */
-#define FIXED_EXPOSURE_LINES 1191
-#define FIXED_GAIN_INDEX     9
-#define FIXED_RED_GAIN       1.8f
-#define FIXED_BLUE_GAIN      1.8f
+#define FIXED_EXPOSURE_LINES 1365 // max=1365, min=16
+#define FIXED_GAIN_INDEX     1
+#define FIXED_RED_GAIN       1.091f
+#define FIXED_BLUE_GAIN      1.970f
 
-#define FOCUS_POS 425
+#define FOCUS_POS 462
+
+#define AIM_MS 200
 
 /*
  * Where captured frames go.
@@ -120,8 +122,13 @@
  */
 #define WINDOW_NUM_MAX      55
 #define WINDOW_INPUT_TIMEOUT_MS 5000
+#define CAPTURE_MODE_INPUT_TIMEOUT_MS 5000
 #define TEST_PATTERN        0
 
+typedef enum {
+    CAPTURE_MODE_WINDOW,
+    CAPTURE_MODE_FULL_RESOLUTION,
+} capture_mode_t;
 
 #define CAM_DEV_PATH        ESP_VIDEO_MIPI_CSI_DEVICE_NAME
 #define BUFFER_COUNT        2
@@ -129,7 +136,9 @@
 
 static const char *TAG = "ov64a40_snapshot";
 
-static bool read_window_num(int *window_num)
+static bool read_console_line(const char *prompt, char *line, size_t line_size,
+                              uint32_t timeout_ms, bool timeout_is_empty,
+                              int *source_used)
 {
     usb_serial_jtag_driver_config_t usb_config = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
     if (!usb_serial_jtag_is_driver_installed()) {
@@ -140,13 +149,12 @@ static bool read_window_num(int *window_num)
         }
     }
 
-    char line[16];
     size_t len = 0;
     bool line_received = false;
     int input_source = 0;
     TickType_t start = xTaskGetTickCount();
-    TickType_t timeout = pdMS_TO_TICKS(WINDOW_INPUT_TIMEOUT_MS);
-    printf("WINDOW_NUM> ");
+    TickType_t timeout = pdMS_TO_TICKS(timeout_ms);
+    printf("%s", prompt);
     fflush(stdout);
     /* USB Serial/JTAG is the output mirror; also accept input on the primary UART. */
     while ((TickType_t)(xTaskGetTickCount() - start) < timeout) {
@@ -165,7 +173,7 @@ static bool read_window_num(int *window_num)
                 read_source = 2;
             }
             if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-                ESP_LOGE(TAG, "reading window number from console failed: errno=%d", errno);
+                ESP_LOGE(TAG, "reading console input failed: errno=%d", errno);
                 return false;
             }
         }
@@ -183,17 +191,75 @@ static bool read_window_num(int *window_num)
         if (input_source == 0) {
             input_source = read_source;
         }
-        if (len + 1 >= sizeof(line)) {
-            ESP_LOGE(TAG, "window number input is too long");
+        if (len + 1 >= line_size) {
+            ESP_LOGE(TAG, "console input is too long");
             return false;
         }
         line[len++] = (char)ch;
     }
     if (!line_received) {
-        ESP_LOGE(TAG, "timed out waiting for window number over serial input");
+        if (timeout_is_empty) {
+            line[0] = '\0';
+            if (source_used != NULL) {
+                *source_used = 0;
+            }
+            return true;
+        }
+        ESP_LOGE(TAG, "timed out waiting for console input");
         return false;
     }
     line[len] = '\0';
+    if (source_used != NULL) {
+        *source_used = input_source;
+    }
+    return true;
+}
+
+static bool read_capture_mode(capture_mode_t *mode)
+{
+    char line[16];
+    if (!read_console_line("CAPTURE_MODE> ", line, sizeof(line),
+                           CAPTURE_MODE_INPUT_TIMEOUT_MS, true, NULL)) {
+        return false;
+    }
+
+    if (line[0] == '\0') {
+        *mode = CAPTURE_MODE_WINDOW;
+        ESP_LOGI(TAG, "capture mode: sensor windows (mosaic)");
+        return true;
+    }
+
+    int selected_mode = -1;
+    bool conflicting_modes = false;
+    for (const unsigned char *p = (const unsigned char *)line; *p != '\0'; p++) {
+        int value = *p == '0' ? 0 : (*p == '1' ? 1 : -1);
+        if (value >= 0) {
+            if (selected_mode >= 0 && selected_mode != value) {
+                conflicting_modes = true;
+                break;
+            }
+            selected_mode = value;
+        }
+    }
+    if (selected_mode < 0 || conflicting_modes) {
+        ESP_LOGE(TAG, "invalid capture mode input; expected 0 (windows) or 1 (1920x1080)");
+        return false;
+    }
+
+    *mode = selected_mode == 0 ? CAPTURE_MODE_WINDOW : CAPTURE_MODE_FULL_RESOLUTION;
+    ESP_LOGI(TAG, "capture mode: %s", selected_mode == 0
+             ? "sensor windows (mosaic)" : "full-resolution 1920x1080");
+    return true;
+}
+
+static bool read_window_num(int *window_num)
+{
+    char line[16];
+    int input_source;
+    if (!read_console_line("WINDOW_NUM> ", line, sizeof(line),
+                           WINDOW_INPUT_TIMEOUT_MS, false, &input_source)) {
+        return false;
+    }
 
     errno = 0;
     char *end;
@@ -214,6 +280,30 @@ static bool read_window_num(int *window_num)
     ESP_LOGI(TAG, "received window command over %s",
              input_source == 1 ? "USB Serial/JTAG" : "primary UART");
     return true;
+}
+
+static bool set_sensor_resolution(int camera_fd, uint32_t width, uint32_t height)
+{
+    for (uint32_t index = 0; ; index++) {
+        struct v4l2_sensor_format_enum sensor_format = { .index = index };
+        if (ioctl(camera_fd, VIDIOC_ENUM_SENSOR_FMT, &sensor_format) != 0) {
+            break;
+        }
+        if (sensor_format.format.width == width && sensor_format.format.height == height) {
+            if (ioctl(camera_fd, VIDIOC_S_SENSOR_FMT, &sensor_format.format) != 0) {
+                ESP_LOGE(TAG, "setting sensor format %s failed: errno=%d",
+                         sensor_format.format.name, errno);
+                return false;
+            }
+            ESP_LOGI(TAG, "selected sensor format: %s (%" PRIu32 "x%" PRIu32 ")",
+                     sensor_format.format.name, width, height);
+            return true;
+        }
+    }
+
+    ESP_LOGE(TAG, "sensor format %" PRIu32 "x%" PRIu32 " is not available",
+             width, height);
+    return false;
 }
 
 static const esp_video_init_csi_config_t csi_config[] = {{
@@ -454,6 +544,56 @@ static int ctrl_get(int fd, uint32_t id)
     return c.value;
 }
 
+static bool isp_wb_gains_get(int isp_fd, float *red_gain, float *blue_gain)
+{
+    esp_video_isp_wb_t wb = {0};
+    struct v4l2_ext_control control = {
+        .id = V4L2_CID_USER_ESP_ISP_WB,
+        .p_u8 = (uint8_t *)&wb,
+        .size = sizeof(wb),
+    };
+    struct v4l2_ext_controls controls = {
+        .ctrl_class = V4L2_CTRL_CLASS_USER,
+        .count = 1,
+        .controls = &control,
+    };
+
+    if (ioctl(isp_fd, VIDIOC_G_EXT_CTRLS, &controls) != 0) {
+        return false;
+    }
+    *red_gain = wb.red_gain;
+    *blue_gain = wb.blue_gain;
+    return true;
+}
+
+static bool set_isp_awb_statistics(int isp_fd, bool enable)
+{
+    esp_video_isp_awb_t awb = {0};
+    struct v4l2_ext_control control = {
+        .id = V4L2_CID_USER_ESP_ISP_AWB,
+        .p_u8 = (uint8_t *)&awb,
+        .size = sizeof(awb),
+    };
+    struct v4l2_ext_controls controls = {
+        .ctrl_class = V4L2_CID_USER_CLASS,
+        .count = 1,
+        .controls = &control,
+    };
+
+    if (ioctl(isp_fd, VIDIOC_G_EXT_CTRLS, &controls) != 0) {
+        ESP_LOGE(TAG, "reading ISP AWB settings failed: errno=%d", errno);
+        return false;
+    }
+
+    awb.enable = enable;
+    if (ioctl(isp_fd, VIDIOC_S_EXT_CTRLS, &controls) != 0) {
+        ESP_LOGE(TAG, "setting ISP AWB statistics %s failed: errno=%d",
+                 enable ? "enabled" : "disabled", errno);
+        return false;
+    }
+    return true;
+}
+
 static bool apply_fixed_controls(int camera_fd, int isp_fd)
 {
     struct v4l2_ext_control sensor_controls[] = {
@@ -493,6 +633,29 @@ static bool apply_fixed_controls(int camera_fd, int isp_fd)
     ESP_LOGI(TAG, "fixed settings: exposure=%d lines, gain index=%d, "
                   "red gain=%.3f, blue gain=%.3f",
              FIXED_EXPOSURE_LINES, FIXED_GAIN_INDEX, FIXED_RED_GAIN, FIXED_BLUE_GAIN);
+    return true;
+}
+
+static bool configure_capture_automation(capture_mode_t mode, int isp_fd)
+{
+    bool automatic = mode == CAPTURE_MODE_FULL_RESOLUTION;
+    esp_video_isp_pipeline_agc_status_t agc_status = automatic
+            ? ESP_VIDEO_ISP_PIPELINE_AGC_ENABLE
+            : ESP_VIDEO_ISP_PIPELINE_AGC_DISABLE;
+    esp_err_t ret = esp_video_isp_pipeline_set_agc_status(agc_status);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "setting ISP auto exposure status failed: %s", esp_err_to_name(ret));
+        return false;
+    }
+    if (!set_isp_awb_statistics(isp_fd, automatic)) {
+        return false;
+    }
+
+    if (automatic) {
+        ESP_LOGI(TAG, "automatic exposure, gain, and white balance enabled");
+        return true;
+    }
+    ESP_LOGI(TAG, "automatic exposure and white balance disabled for fixed mosaic settings");
     return true;
 }
 
@@ -579,7 +742,7 @@ static void camera_session_deinit(camera_session_t *camera)
 #endif
 }
 
-static bool camera_session_init(camera_session_t *camera)
+static bool camera_session_init(camera_session_t *camera, capture_mode_t mode)
 {
     *camera = (camera_session_t) {
         .fd = -1,
@@ -602,6 +765,10 @@ static bool camera_session_init(camera_session_t *camera)
     camera->fd = open(CAM_DEV_PATH, O_RDONLY);
     if (camera->fd < 0) {
         ESP_LOGE(TAG, "open %s failed", CAM_DEV_PATH);
+        goto fail;
+    }
+    if (mode == CAPTURE_MODE_FULL_RESOLUTION
+            && !set_sensor_resolution(camera->fd, 1920, 1080)) {
         goto fail;
     }
     camera->isp_fd = open(ESP_VIDEO_ISP1_DEVICE_NAME, O_RDWR);
@@ -700,7 +867,11 @@ static bool camera_session_init(camera_session_t *camera)
         goto fail;
     }
     camera->streaming = true;
-    if (!apply_fixed_controls(camera->fd, camera->isp_fd)) {
+    if (!configure_capture_automation(mode, camera->isp_fd)) {
+        goto fail;
+    }
+    if (mode == CAPTURE_MODE_WINDOW
+            && !apply_fixed_controls(camera->fd, camera->isp_fd)) {
         goto fail;
     }
 
@@ -715,48 +886,108 @@ fail:
     return false;
 }
 
-static bool capture_window(camera_session_t *camera, int window_num)
+static bool capture_window(camera_session_t *camera, capture_mode_t mode, int window_num)
 {
     bool capture_succeeded = false;
     bool keeper_requeued = false;
     bool keeper_dequeued = false;
     struct v4l2_buffer buf = {0};
     int fd = camera->fd;
-    ESP_LOGI(TAG, "using sensor window %d", window_num);
+    if (mode == CAPTURE_MODE_WINDOW) {
+        ESP_LOGI(TAG, "using sensor window %d", window_num);
+    } else {
+        ESP_LOGI(TAG, "capturing full sensor frame at 1920x1080");
+    }
 
     const uint32_t w = camera->width;
     const uint32_t h = camera->height;
 
-    ESP_LOGI(TAG, "   t (ms) | luma | exp | gain_idx");
-
-    /*
-     * Recycle frames during ISP warm-up, then keep the last one. Exposure,
-     * gain, and white balance are fixed and independent of the selected crop.
-     */
+    ESP_LOGI(TAG, "   t (ms) | luma | exp | gain_idx | RED_GAIN | BLUE_GAIN");
     uint32_t t_start = esp_log_timestamp();
     uint32_t luma_prev = UINT32_MAX;
     int exp_prev = -2, gain_prev = -2;   /* -1 is "no such control", so start outside it */
     uint32_t frames_seen = 0;
-    buf = (struct v4l2_buffer){ .type = camera->type, .memory = V4L2_MEMORY_MMAP };
-    if (ioctl(fd, VIDIOC_DQBUF, &buf) != 0) {
-        ESP_LOGE(TAG, "DQBUF failed or timed out after %" PRIu32 " frame(s): errno=%d",
-                 frames_seen, errno);
-        goto capture_done;
+
+    if (mode == CAPTURE_MODE_WINDOW) {
+        /*
+        * Recycle frames during ISP warm-up, then keep the last one. Exposure,
+        * gain, and white balance are fixed and independent of the selected crop.
+        */
+        buf = (struct v4l2_buffer){ .type = camera->type, .memory = V4L2_MEMORY_MMAP };
+        if (ioctl(fd, VIDIOC_DQBUF, &buf) != 0) {
+            ESP_LOGE(TAG, "DQBUF failed or timed out after %" PRIu32 " frame(s): errno=%d",
+                    frames_seen, errno);
+            goto capture_done;
+        }
+
+        if (ioctl(fd, VIDIOC_QBUF, &buf) != 0) {
+            ESP_LOGE(TAG, "requeueing frame buffer %u failed: errno=%d", buf.index, errno);
+            goto capture_done;
+        }
+
+        if (ioctl(fd, VIDIOC_DQBUF, &buf) != 0) {
+            ESP_LOGE(TAG, "DQBUF failed or timed out after %" PRIu32 " frame(s): errno=%d",
+                    frames_seen, errno);
+            goto capture_done;
+        }
+    } else {
+        const int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        struct v4l2_query_ext_ctrl q = { .id = V4L2_CID_EXPOSURE };
+        if (ioctl(fd, VIDIOC_QUERY_EXT_CTRL, &q) == 0) {
+            ESP_LOGI(TAG, "AE headroom: exposure %lld..%lld lines",
+                     (long long)q.minimum, (long long)q.maximum);
+        }
+        struct v4l2_querymenu qm = { .id = V4L2_CID_GAIN };
+        int n = 0;
+        long long top = 0;
+        for (qm.index = 0; ioctl(fd, VIDIOC_QUERYMENU, &qm) == 0; qm.index++) {
+            top = qm.value;
+            n++;
+        }
+        if (n) {
+            ESP_LOGI(TAG, "AE headroom: gain menu 0..%d, max %lld milli", n - 1, top);
+        }
+
+        uint32_t t_end = t_start + AIM_MS;
+        uint32_t luma_first = 0, luma_last = 0;
+        bool first = true;
+        do {
+            buf = (struct v4l2_buffer){ .type = type, .memory = V4L2_MEMORY_MMAP };
+            if (ioctl(fd, VIDIOC_DQBUF, &buf) != 0)
+                ESP_LOGE(TAG, "DQBUF failed");
+
+            uint32_t luma = frame_luma(camera->buffer[buf.index], w, h);;
+            luma_last = luma;
+            if (first) { luma_first = luma; first = false; }
+            /*
+            * Print on any movement, in luma OR in what AE is asking the sensor
+            * for. Luma alone is ambiguous: a flat column can mean AE converged,
+            * or that it is still pushing and the scene will not respond.
+            */
+            int exp = ctrl_get(fd, V4L2_CID_EXPOSURE);
+            int gidx = ctrl_get(fd, V4L2_CID_GAIN);
+            float red_gain, blue_gain;
+            uint32_t elapsed = esp_log_timestamp() - t_start;
+            if (isp_wb_gains_get(camera->isp_fd, &red_gain, &blue_gain)) {
+                ESP_LOGI(TAG, "   %6" PRIu32 " | %4" PRIu32 " | %4d | %d | %8.3f | %9.3f",
+                         elapsed, luma, exp, gidx, red_gain, blue_gain);
+            } else {
+                ESP_LOGW(TAG, "reading ISP red/blue gains failed");
+                ESP_LOGI(TAG, "   %6" PRIu32 " | %4" PRIu32 " | %4d | %d | unavailable",
+                         elapsed, luma, exp, gidx);
+            }
+            luma_prev = luma;
+            exp_prev = exp;
+            gain_prev = gidx;
+
+            if (esp_log_timestamp() < t_end) {
+                ioctl(fd, VIDIOC_QBUF, &buf);            /* discard, keep streaming */
+            }
+        } while (esp_log_timestamp() < t_end);
     }
 
-    if (ioctl(fd, VIDIOC_QBUF, &buf) != 0) {
-        ESP_LOGE(TAG, "requeueing frame buffer %u failed: errno=%d", buf.index, errno);
-        goto capture_done;
-    }
-
-    if (ioctl(fd, VIDIOC_DQBUF, &buf) != 0) {
-        ESP_LOGE(TAG, "DQBUF failed or timed out after %" PRIu32 " frame(s): errno=%d",
-                 frames_seen, errno);
-        goto capture_done;
-    }
-
-    ESP_LOGI(TAG, "selecting window %d", window_num);
 #if TEST_PATTERN
+    ESP_LOGI(TAG, "enabling sensor test pattern");
     {
         struct v4l2_ext_control c = { .id = V4L2_CID_TEST_PATTERN, .value = 1};
         struct v4l2_ext_controls cs = { .ctrl_class = V4L2_CTRL_CLASS_IMAGE_PROC, .count = 1, .controls = &c };
@@ -767,7 +998,8 @@ static bool capture_window(camera_session_t *camera, int window_num)
         }
     }
 #else
-    {
+    if (mode == CAPTURE_MODE_WINDOW) {
+        ESP_LOGI(TAG, "selecting window %d", window_num);
         // prepare for the next window
         window_num++;
         if(window_num == 56)
@@ -785,32 +1017,17 @@ static bool capture_window(camera_session_t *camera, int window_num)
     }
 #endif
 
-    uint32_t luma = frame_luma(camera->buffer[buf.index], w, h);
-    /*
-     * Luma can vary with each crop; sensor controls should not.
-     */
-    int exp = ctrl_get(fd, V4L2_CID_EXPOSURE);
-    int gidx = ctrl_get(fd, V4L2_CID_GAIN);
-    if (frames_seen == 1 || frames_seen % 30 == 0
-            || luma > luma_prev + 1 || luma + 1 < luma_prev
-            || exp != exp_prev || gidx != gain_prev) {
-        ESP_LOGI(TAG, "   %6" PRIu32 " | %4" PRIu32 " | %4d | %d",
-                 esp_log_timestamp() - t_start, luma, exp, gidx);
-        luma_prev = luma;
-        exp_prev = exp;
-        gain_prev = gidx;
-    }
 
     ESP_LOGI(TAG, "captured frame: bytesused=%" PRIu32 " (expected %" PRIu32 ")",
              buf.bytesused, w * h * 2);
-    ESP_LOGI(TAG, "keeper frame luma=%" PRIu32 ", exposure=%d lines, gain index=%d",
-             frame_luma(camera->buffer[buf.index], w, h),
-             ctrl_get(fd, V4L2_CID_EXPOSURE), ctrl_get(fd, V4L2_CID_GAIN));
     {
         const uint8_t *frame = stage_frame(fd, &buf, w, h, camera->buffer,
                                            &keeper_requeued);
 #if IMAGE_OUT_SERIAL
-        esp_err_t send_ret = serial_send_jpeg("ov64a40" FLIP_SUFFIX, frame, w, h);
+        const char *name = mode == CAPTURE_MODE_FULL_RESOLUTION
+                           ? "ov64a40_1920x1080" FLIP_SUFFIX
+                           : "ov64a40" FLIP_SUFFIX;
+        esp_err_t send_ret = serial_send_jpeg(name, frame, w, h);
         if (send_ret != ESP_OK) {
             ESP_LOGE(TAG, "serial image transfer failed: %s", esp_err_to_name(send_ret));
             goto capture_done;
@@ -850,17 +1067,29 @@ capture_done:
 void app_main(void)
 {
     ESP_LOGI(TAG, "OV64A40 snapshot");
+    capture_mode_t mode;
+    if (!read_capture_mode(&mode)) {
+        ESP_LOGE(TAG, "capture mode selection failed");
+        return;
+    }
+
     camera_session_t camera;
-    if (!camera_session_init(&camera)) {
+    if (!camera_session_init(&camera, mode)) {
         ESP_LOGE(TAG, "camera session initialization failed");
         return;
     }
+    if (mode == CAPTURE_MODE_FULL_RESOLUTION) {
+        capture_window(&camera, mode, 0);
+        camera_session_deinit(&camera);
+        return;
+    }
+
     for (;;) {
         int window_num;
         if (!read_window_num(&window_num)) {
             ESP_LOGI(TAG, "==== done — invalid window number ====");
             continue;
         }
-        capture_window(&camera, window_num);
+        capture_window(&camera, mode, window_num);
     }
 }

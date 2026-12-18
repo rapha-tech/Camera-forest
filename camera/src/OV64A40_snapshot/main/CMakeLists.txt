@@ -2,6 +2,7 @@ idf_component_register(
     SRCS "ov64a40_snapshot_main.c"
     INCLUDE_DIRS "."
     REQUIRES esp_video ov64a40 imx_serial_img fatfs esp_driver_sdmmc esp_driver_jpeg esp_driver_uart esp_driver_usb_serial_jtag esp_driver_isp hal
+    PRIV_REQUIRES esp_ipa
 )
 
 # Fail the build if the OV64A40 ISP tuning config did not resolve. esp_ipa's own

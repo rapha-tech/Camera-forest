@@ -1,5 +1,6 @@
 # Environnement
 .vscode/
+__pycache__/
 
 
 # ESP-IDF

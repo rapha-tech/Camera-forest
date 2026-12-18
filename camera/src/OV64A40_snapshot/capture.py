@@ -81,6 +81,7 @@ DONE_MARK = b'==== done'
 # purpose: it is how a scripted --keys run stays in step with the board, which
 # is busy for ~7 s per capture and says nothing meanwhile.
 MODE_PROMPT = b'MODESEL> '
+CAPTURE_MODE_PROMPT = b'CAPTURE_MODE> '
 WINDOW_NUM_PROMPT = b'WINDOW_NUM> '
 
 
@@ -269,6 +270,8 @@ def main():
                          'never gets there; a sweep needs ~25 s per position.')
     ap.add_argument('--window-num', type=int, choices=range(56), default=6,
                     help='OV64A40 sensor window number (0-55; default: 6)')
+    ap.add_argument('--resolution', choices=('window', '1920x1080'), default='window',
+                    help='capture a sensor window or one full-resolution 1920x1080 frame')
     ap.add_argument('--windows', type=parse_window_list, default=None,
                     help='capture these window numbers in order without resetting the board')
     ap.add_argument('--out', default='capture',
@@ -293,6 +296,9 @@ def main():
                     help='forward your keystrokes to a MODE_CONSOLE build and echo the '
                          'board back, so modes can be picked by hand while it runs.')
     args = ap.parse_args()
+
+    if args.windows is not None and args.resolution != 'window':
+        ap.error('--windows can only be used with --resolution window')
 
     window_nums = args.windows if args.windows is not None else [args.window_num]
     project = resolve_project(args.project)
@@ -341,6 +347,7 @@ def main():
     buf = bytearray()
     echo_pos, echo_skip = 0, 0
     prompts_answered = 0
+    capture_mode_sent = False
     windows_sent = 0
     batch_frame_index = 0
     batch_frame_pos = 0
@@ -349,63 +356,66 @@ def main():
         d = s.read(65536)
         if d:
             buf += d
-            if args.windows is not None:
-                while batch_frame_index < len(window_nums):
-                    frame_header = HDR.search(buf, batch_frame_pos)
-                    if not frame_header:
-                        break
-                    frame_end = frame_header.end() + int(frame_header.group(5))
-                    if len(buf) < frame_end:
-                        break
-                    if frame_header.group(2) == b'jpeg':
-                        payload = bytes(buf[frame_header.end():frame_end])
-                        crc = int(frame_header.group(6), 16)
-                        if (zlib.crc32(payload) & 0xffffffff) == crc:
-                            window = window_nums[batch_frame_index]
-                            frame_dir = os.path.join(args.out, f'window_{window:02d}')
-                            os.makedirs(frame_dir, exist_ok=True)
-                            frame_path = os.path.join(
-                                frame_dir, f'{frame_header.group(1).decode()}.jpg'
-                            )
-                            temporary_path = frame_path + '.tmp'
-                            with open(temporary_path, 'wb') as frame_file:
-                                frame_file.write(payload)
-                            os.replace(temporary_path, frame_path)
-                    batch_frame_pos = frame_end
-                    batch_frame_index += 1
-            prompts_seen = buf.count(WINDOW_NUM_PROMPT)
-            if windows_sent < len(window_nums) and prompts_seen > windows_sent:
-                window_num = window_nums[windows_sent]
-                s.write(f'W{window_num}\n'.encode('ascii'))
-                windows_sent += 1
-                print(f'--- sent window command W{window_num} '
-                      f'({windows_sent}/{len(window_nums)}) ---')
-            if args.interactive:
-                if echo_skip:
-                    have = min(echo_skip, len(buf) - echo_pos)
-                    echo_pos, echo_skip = echo_pos + have, echo_skip - have
-                if not echo_skip:
-                    echo_pos, echo_skip = echo_console(buf, echo_pos)
-            # Both examples announce when they are finished, so a --seconds
-            # guessed on the high side costs nothing.
-            if args.windows is not None:
-                done_count = buf.count(DONE_MARK)
-                if done_count >= len(window_nums):
-                    print(f'--- board completed {done_count} capture(s) '
-                          f'after {time.time() - t0:.1f}s ---')
+        if not capture_mode_sent and CAPTURE_MODE_PROMPT in buf:
+            mode_command = b'111\n' if args.resolution == '1920x1080' else b'000\n'
+            s.write(mode_command)
+            capture_mode_sent = True
+            print(f'--- selected {args.resolution} capture mode ---')
+        if args.windows is not None:
+            while batch_frame_index < len(window_nums):
+                frame_header = HDR.search(buf, batch_frame_pos)
+                if not frame_header:
                     break
-            elif DONE_MARK in d or DONE_MARK in buf[-len(d) - 32:]:
-                print(f'--- board reported done after {time.time() - t0:.1f}s ---')
+                frame_end = frame_header.end() + int(frame_header.group(5))
+                if len(buf) < frame_end:
+                    break
+                if frame_header.group(2) == b'jpeg':
+                    payload = bytes(buf[frame_header.end():frame_end])
+                    crc = int(frame_header.group(6), 16)
+                    if (zlib.crc32(payload) & 0xffffffff) == crc:
+                        window = window_nums[batch_frame_index]
+                        frame_dir = os.path.join(args.out, f'window_{window:02d}')
+                        os.makedirs(frame_dir, exist_ok=True)
+                        frame_path = os.path.join(
+                            frame_dir, f'{frame_header.group(1).decode()}.jpg'
+                        )
+                        temporary_path = frame_path + '.tmp'
+                        with open(temporary_path, 'wb') as frame_file:
+                            frame_file.write(payload)
+                        os.replace(temporary_path, frame_path)
+                batch_frame_pos = frame_end
+                batch_frame_index += 1
+        prompts_seen = buf.count(WINDOW_NUM_PROMPT)
+        if windows_sent < len(window_nums) and prompts_seen > windows_sent:
+            window_num = window_nums[windows_sent]
+            s.write(f'W{window_num}\n'.encode('ascii'))
+            windows_sent += 1
+            print(f'--- sent window command W{window_num} '
+                  f'({windows_sent}/{len(window_nums)}) ---')
+        if args.interactive:
+            if echo_skip:
+                have = min(echo_skip, len(buf) - echo_pos)
+                echo_pos, echo_skip = echo_pos + have, echo_skip - have
+            if not echo_skip:
+                echo_pos, echo_skip = echo_console(buf, echo_pos)
+        # Both examples announce when they are finished, so a --seconds
+        # guessed on the high side costs nothing.
+        if args.windows is not None:
+            done_count = buf.count(DONE_MARK)
+            if done_count >= len(window_nums):
+                print(f'--- board completed {done_count} capture(s) '
+                      f'after {time.time() - t0:.1f}s ---')
                 break
-            # One queued keystroke per prompt. Counting prompts rather than
-            # timing them keeps a scripted run in step however long a capture
-            # takes, and never sends into the middle of a payload - the board
-            # only prints the prompt when it is back at the top of its loop.
-            if keys and buf.count(MODE_PROMPT) > prompts_answered:
-                k = keys.pop(0)
-                prompts_answered += 1
-                print(f'--- sending {k!r} ---')
-                s.write(k.encode())
+        elif DONE_MARK in d or DONE_MARK in buf[-len(d) - 32:]:
+            print(f'--- board reported done after {time.time() - t0:.1f}s ---')
+            break
+        # One queued keystroke per prompt. Counting prompts rather than timing
+        # them keeps scripted runs in step however long a capture takes.
+        if keys and buf.count(MODE_PROMPT) > prompts_answered:
+            k = keys.pop(0)
+            prompts_answered += 1
+            print(f'--- sending {k!r} ---')
+            s.write(k.encode())
         if args.interactive:
             k = read_keypress()
             if k:
@@ -473,11 +483,15 @@ def main():
     if not images:
         print('  no images in the stream. Wrong --baud, or the run had not finished?')
     # The frame table is one line per frame and would bury everything else.
-    for line in log.splitlines()[-15:]:
+    for line in log.splitlines()[-50:]:
         if not line.startswith('VIDFRAME'):
             print(line)
     if args.windows is not None and len(images) != len(window_nums):
         sys.exit(f'expected {len(window_nums)} frames, received {len(images)}')
+    if args.resolution == '1920x1080':
+        if len(images) != 1 or images[0][2:4] != (1920, 1080):
+            got = ', '.join(f'{image[2]}x{image[3]}' for image in images) or 'no image'
+            sys.exit(f'expected one 1920x1080 frame, received {len(images)} frame(s): {got}')
 
 
 if __name__ == '__main__':
