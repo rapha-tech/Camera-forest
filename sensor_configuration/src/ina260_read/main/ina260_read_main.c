@@ -1,4 +1,6 @@
 #include <stdio.h>
+#include "driver/gpio.h"
+#include "driver/i2c_master.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/i2c_types.h"
@@ -8,10 +10,12 @@
 #include "ina260.h"
 
 
-#define SHTC3_SDA_GPIO           CONFIG_SHTC3_I2C_SDA  /*!< gpio number for I2C master data  */
-#define SHTC3_SCL_GPIO           CONFIG_SHTC3_I2C_SCL  /*!< gpio number for I2C master clock */
+#define INA260_SDA_GPIO  GPIO_NUM_7
+#define INA260_SCL_GPIO  GPIO_NUM_8
 
-static const char *TAG = "SHTC3";
+#define INA260_I2C_FREQ  100000
+
+static const char *TAG = "INA260";
 
 // Task to read the sensor data
 void shtc3_read_task(void *pvParameters)
@@ -32,12 +36,12 @@ void shtc3_read_task(void *pvParameters)
     }
 }
 
-i2c_master_bus_handle_t i2c_bus_init(uint8_t sda_io, uint8_t scl_io)
+i2c_master_bus_handle_t i2c_bus_init(gpio_num_t sda_io, gpio_num_t scl_io)
 {
     ESP_LOGI(TAG, "Initializing I2C bus with SDA GPIO %d, SCL GPIO %d", sda_io, scl_io);
     
     i2c_master_bus_config_t i2c_bus_config = {
-        .i2c_port = CONFIG_SHTC3_I2C_NUM,
+        .i2c_port = I2C_NUM_0,
         .sda_io_num = sda_io,
         .scl_io_num = scl_io,
         .clk_source = I2C_CLK_SRC_DEFAULT,
@@ -59,7 +63,7 @@ i2c_master_bus_handle_t i2c_bus_init(uint8_t sda_io, uint8_t scl_io)
 
 void app_main(void)
 {
-    i2c_master_bus_handle_t bus_handle = i2c_bus_init(SHTC3_SDA_GPIO, SHTC3_SCL_GPIO);
+    i2c_master_bus_handle_t bus_handle = i2c_bus_init(GPIO_NUM_7, GPIO_NUM_8);
     
     if (bus_handle == NULL) {
         ESP_LOGE(TAG, "Failed to initialize I2C bus, aborting");
