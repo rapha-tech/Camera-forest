@@ -78,6 +78,8 @@
 #define FIXED_RED_GAIN       1.8f
 #define FIXED_BLUE_GAIN      1.8f
 
+#define FOCUS_POS 425
+
 /*
  * Where captured frames go.
  *
@@ -224,13 +226,21 @@ static const esp_video_init_csi_config_t csi_config[] = {{
     .pwdn_pin  = CAM_PWDN_PIN,
 }};
 
-/*
- * No .cam_motor entry, unlike the IMX708 example. The v2 module is fixed-focus:
- * an I2C scan with one plugged in answers at 0x10 (sensor), 0x18 (the board's
- * audio codec) and 0x64 (PMIC) only - there is no VCM at 0x0c to drive.
- */
+static const esp_video_init_cam_motor_config_t motor_config[] = {{
+    .sccb_config = {
+        .init_sccb = true,
+        .i2c_config = { .port = CAM_SCCB_I2C_PORT, .scl_pin = CAM_SCCB_SCL_PIN, .sda_pin = CAM_SCCB_SDA_PIN },
+        .freq = CAM_SCCB_FREQ_HZ,
+    },
+    /* The Pi 15-pin CSI connector routes none of these to the host. */
+    .reset_pin  = -1,
+    .pwdn_pin   = -1,
+    .signal_pin = -1,
+}};
+
 static const esp_video_init_config_t cam_config = {
     .csi = csi_config,
+    .cam_motor = motor_config,
 };
 
 #if IMAGE_OUT_SD
@@ -374,6 +384,23 @@ static esp_err_t serial_send_jpeg(const char *name, const uint8_t *rgb565, uint3
     return ret;
 }
 #endif /* IMAGE_OUT_SERIAL */
+
+
+/* ---- Focus ------------------------------------------------------------- */
+
+/*
+ * The VCM is exposed on the same video device as the sensor, as the standard
+ * V4L2_CID_FOCUS_ABSOLUTE control. The value is a raw 10-bit DAC code, not a
+ * distance: bigger means the lens is pushed further out, i.e. focused closer.
+ */
+
+static bool focus_set(int fd, int pos)
+{
+    struct v4l2_ext_control c = { .id = V4L2_CID_FOCUS_ABSOLUTE, .value = pos };
+    struct v4l2_ext_controls cs = { .ctrl_class = V4L2_CID_CAMERA_CLASS, .count = 1, .controls = &c };
+
+    return ioctl(fd, VIDIOC_S_EXT_CTRLS, &cs) == 0;
+}
 
 /*
  * Staging copy of the frame.
@@ -661,6 +688,11 @@ static bool camera_session_init(camera_session_t *camera)
             ESP_LOGE(TAG, "queueing capture buffer %d failed: errno=%d", i, errno);
             goto fail;
         }
+    }
+
+     if (!focus_set(camera->fd, FOCUS_POS)) {
+        ESP_LOGE(TAG, "failed to set focus code %d - is the DW9807 detected?", FOCUS_POS);
+        goto fail;
     }
 
     if (ioctl(camera->fd, VIDIOC_STREAMON, &camera->type) != 0) {

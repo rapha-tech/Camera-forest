@@ -16,30 +16,16 @@
 
 #include <stdint.h>
 
-/* Control. 0x00 = active, 0x01 = power down (lens returns to its rest stop). */
-#define DW9807_REG_CTL          0x02
+#define BU64754_REG_ACTIVE     0x07
+#define BU64754_ACTIVE_MODE	   0x8080
+#define BU64754_POWER_DOWN     0x00
 
-/* DAC code, bits [9:8]. A 3-byte write from here auto-increments into the LSB. */
-#define DW9807_REG_MSB          0x03
-/* DAC code, bits [7:0]. */
-#define DW9807_REG_LSB          0x04
+#define BU64754_REG_SERVE	  0xd9
+#define BU64754_SERVE_ON	  0x0404
 
-/*
- * Status. Bit 0 is set while the chip is busy applying a previous write; the
- * datasheet requires polling it clear before writing a new position, otherwise
- * the write is dropped and the lens silently stays where it was.
- */
-#define DW9807_REG_STATUS       0x05
-#define DW9807_STATUS_BUSY      0x01
-/* Bits 7:2 are reserved and read back as 0 - used as a weak presence check. */
-#define DW9807_STATUS_RESERVED  0xfc
+/* DAC code*/
+#define BU64754_REG_POSITION   0x45
 
-/* Ring-compensation (SAC) mode and resonance period. Left at reset defaults. */
-#define DW9807_REG_MODE         0x06
-#define DW9807_REG_RESONANCE    0x07
-
-#define DW9807_CTL_ACTIVE       0x00
-#define DW9807_CTL_POWER_DOWN   0x01
 
 /* Time for the regulator to come up after CTL goes active, milliseconds. */
 #define DW9807_POWER_UP_TIME_MS 2

@@ -10,6 +10,15 @@ if(CONFIG_CAMERA_OV64A40)
     list(APPEND priv_include_dirs "private_include")
 endif()
 
+# Autofocus actuators. These are separate chips from the sensor, on their own
+# I2C addresses, with their own detect array (".esp_cam_motor_detect_fn") - the
+# BU64754 is the VCM inside the Arducam owlsight module alongside the IMX708.
+if(CONFIG_CAM_MOTOR_BU64754)
+    list(APPEND srcs "../bu64754/bu64754.c")
+    list(APPEND include_dirs "../bu64754/include")
+    list(APPEND priv_include_dirs "../bu64754/private_include")
+endif()
+
 # ISP tuning (IPA) configs live in sensors/<name>/cfg/<name>_default.json, but
 # they CANNOT be registered from here: esp_ipa reads ESP_IPA_JSON_CONFIG_FILE_PATH
 # while its own CMakeLists is processed, which has already happened by the time a
@@ -33,4 +42,8 @@ idf_component_register(
 # since nothing in the app references it directly.
 if(CONFIG_CAMERA_OV64A40)
     target_link_libraries(${COMPONENT_LIB} INTERFACE "-u ov64a40_detect")
+endif()
+
+if(CONFIG_CAM_MOTOR_BU64754)
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "-u bu64754_detect")
 endif()

@@ -32,3 +32,9 @@ menu "Camera Sensor (omnivision)"
 
     endif # CAMERA_OV64A40
 endmenu
+
+menu "Camera Motor (BU64754)"
+
+    rsource "../bu64754/Kconfig.bu64754"
+
+endmenu

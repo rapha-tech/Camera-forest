@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Dongwoon DW9807 VCM autofocus actuator - the lens driver on the Raspberry Pi
- * Camera Module 3 (IMX708), at I2C 0x0c.
+ * Camera Module 3 (IMX708), at I2C 0x76.
  *
  * Structured against the esp_cam_sensor "motor" contract, which esp_video wires
  * up like this:
@@ -13,7 +13,7 @@
  *        ^                                    |
  *        |                            V4L2_CID_FOCUS_ABSOLUTE
  *   ISP AF statistics                         v
- *   (definition per window)  <---  this driver  --->  DW9807 DAC
+ *   (definition per window)  <---  this driver  --->  BU64754 DAC
  *
  * The AF algorithm is closed-loop contrast detection: it moves the lens, reads
  * back the ISP's "definition" (edge energy) statistic for the AF windows, and
@@ -42,95 +42,29 @@
 
 static const char *TAG = "bu64754";
 
-/*
- * Position is reported to callers as the full electrical range of the 10-bit DAC.
- *
- * Only part of that range corresponds to real focus distances: on the Camera
- * Module 3 the lens reaches infinity somewhere around code 420 and its closest
- * macro distance around code 920 (those figures come from libcamera's imx708
- * tuning file, which maps dioptres to DAC codes). Codes below the infinity
- * point just push the lens against its rest stop and codes above the macro
- * point push it against the other one - both focus-wise useless but
- * electrically legal.
- *
- * That useful sub-range belongs in the IPA JSON ("af": min_pos / max_pos), not
- * here, so a scan does not spend its points outside it. This driver keeps
- * reporting the honest hardware range so a calibration sweep can still visit
- * the whole travel and find where the real limits are on your module.
- */
-#define DW9807_MIN_POS          0
-#define DW9807_MAX_POS          DW9807_MAX_DAC_CODE
+#define BU64754_MIN_POS          0
+#define BU64754_MAX_POS          BU64754_MAX_DAC_CODE
 
-#define DW9807_INIT_POS         CONFIG_CAM_MOTOR_DW9807_INIT_POS
-#define DW9807_PERIOD_IN_US     CONFIG_CAM_MOTOR_DW9807_PERIOD_US
+#define BU64754_INIT_POS         CONFIG_CAM_MOTOR_BU64754_INIT_POS
+#define BU64754_PERIOD_IN_US     CONFIG_CAM_MOTOR_BU64754_PERIOD_US
 
-/*
- * Retracting the lens in one jump makes it hit the rest stop hard - audible as
- * a click, and not something to do on every power-down. Step it back instead.
- * The step is coarse because a FreeRTOS tick is 10 ms at the default 100 Hz, so
- * a fine ramp would cost most of a second in the teardown path.
- */
-#define DW9807_RETRACT_STEP     128
-
-static esp_err_t dw9807_write_reg(esp_sccb_io_handle_t sccb_handle, uint8_t reg, uint8_t val)
+static esp_err_t bu64754_write_reg(esp_sccb_io_handle_t sccb_handle, uint8_t reg, uint16_t val)
 {
-    return esp_sccb_transmit_reg_a8v8(sccb_handle, reg, val);
+    return esp_sccb_transmit_reg_a8v16(sccb_handle, reg, val);
 }
 
-static esp_err_t dw9807_read_reg(esp_sccb_io_handle_t sccb_handle, uint8_t reg, uint8_t *val)
+static esp_err_t bu64754_read_reg(esp_sccb_io_handle_t sccb_handle, uint8_t reg, uint16_t *val)
 {
-    return esp_sccb_transmit_receive_reg_a8v8(sccb_handle, reg, val);
-}
-
-/*
- * Wait for the chip to finish applying the previous DAC write. The datasheet
- * requires this: a write issued while busy is acknowledged on the bus but
- * discarded, so skipping the poll shows up as a lens that ignores some moves
- * rather than as an I2C error.
- */
-static esp_err_t dw9807_wait_idle(esp_cam_motor_device_t *dev)
-{
-    uint8_t status = 0;
-
-    for (int i = 0; i < DW9807_BUSY_POLL_MAX; i++) {
-        esp_err_t ret = dw9807_read_reg(dev->sccb_handle, DW9807_REG_STATUS, &status);
-        if (ret != ESP_OK) {
-            return ret;
-        }
-        if (!(status & DW9807_STATUS_BUSY)) {
-            return ESP_OK;
-        }
-        esp_rom_delay_us(DW9807_BUSY_POLL_US);
-    }
-
-    ESP_LOGW(TAG, "still busy after %d polls (status=0x%02x)", DW9807_BUSY_POLL_MAX, status);
-    return ESP_ERR_TIMEOUT;
+    return esp_sccb_transmit_receive_reg_a8v16(sccb_handle, reg, val);
 }
 
 /* Move the lens. pos is a raw DAC code, clamped to the electrical range. */
-static esp_err_t dw9807_set_pos_code(esp_cam_motor_device_t *dev, int pos)
+static esp_err_t bu64754_set_pos_code(esp_cam_motor_device_t *dev, uint16_t pos)
 {
     esp_err_t ret;
 
-    if (pos > DW9807_MAX_POS) {
-        pos = DW9807_MAX_POS;
-    } else if (pos < DW9807_MIN_POS) {
-        pos = DW9807_MIN_POS;
-    }
-
-    ret = dw9807_wait_idle(dev);
-    if (ret != ESP_OK) {
-        return ret;
-    }
-
-    /*
-     * One 3-byte transfer {0x03, code[9:8], code[7:0]} - the chip auto-increments
-     * from MSB into LSB, so the 10-bit code lands atomically. esp_sccb's a8v16
-     * helper emits exactly that byte sequence (address, then value big-endian).
-     * Writing the two registers separately would step the lens through a bogus
-     * intermediate position on every move that crosses a 256-code boundary.
-     */
-    ret = esp_sccb_transmit_reg_a8v16(dev->sccb_handle, DW9807_REG_MSB, (uint16_t)pos & 0x03ff);
+    pos &= BU64754_MAX_DAC_CODE;
+    ret = esp_sccb_transmit_reg_a8v16(dev->sccb_handle, BU64754_REG_POSITION, pos);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "failed to write DAC code %d", pos);
         return ESP_CAM_MOTOR_ERR_FAILED_SET_POS;
@@ -150,31 +84,25 @@ static esp_err_t dw9807_set_pos_code(esp_cam_motor_device_t *dev, int pos)
     return ESP_OK;
 }
 
-static esp_err_t dw9807_active(esp_cam_motor_device_t *dev)
+static esp_err_t bu64754_active(esp_cam_motor_device_t *dev)
 {
-    esp_err_t ret = dw9807_write_reg(dev->sccb_handle, DW9807_REG_CTL, DW9807_CTL_ACTIVE);
-    ESP_RETURN_ON_ERROR(ret, TAG, "failed to leave power-down");
+    esp_err_t ret = bu64754_write_reg(dev->sccb_handle, BU64754_REG_ACTIVE, BU64754_ACTIVE_MODE);
+    ESP_RETURN_ON_ERROR(ret, TAG, "Failed to set active mode");
+
+    ret = bu64754_write_reg(dev->sccb_handle, BU64754_REG_SERVE, BU64754_SERVE_ON);
+    ESP_RETURN_ON_ERROR(ret, TAG, "Failed to enable serve");
 
     vTaskDelay(pdMS_TO_TICKS(DW9807_POWER_UP_TIME_MS));
 
     /* Coming out of power-down the DAC is zeroed, so restore where we were. */
-    return dw9807_set_pos_code(dev, dev->current_position);
+    return bu64754_set_pos_code(dev, dev->current_position);
 }
 
-static esp_err_t dw9807_standby(esp_cam_motor_device_t *dev)
+static esp_err_t bu64754_standby(esp_cam_motor_device_t *dev)
 {
-    int pos = dev->current_position;
-
-    /* Walk the lens back towards the rest stop instead of dropping it there. */
-    while (pos > DW9807_RETRACT_STEP) {
-        pos -= DW9807_RETRACT_STEP;
-        if (dw9807_set_pos_code(dev, pos) != ESP_OK) {
-            break;
-        }
-        vTaskDelay(1);
-    }
-
-    return dw9807_write_reg(dev->sccb_handle, DW9807_REG_CTL, DW9807_CTL_POWER_DOWN);
+    esp_err_t ret = bu64754_write_reg(dev->sccb_handle, BU64754_REG_ACTIVE, BU64754_POWER_DOWN);
+    ESP_RETURN_ON_ERROR(ret, TAG, "Failed to enter standby mode");
+    return ret;
 }
 
 /*
@@ -188,7 +116,7 @@ static esp_err_t dw9807_standby(esp_cam_motor_device_t *dev)
  * direct-drive path below is the configuration with known-good behaviour.
  * regs is empty for that reason, not by omission.
  */
-static const esp_cam_motor_format_t dw9807_format_info[] = {
+static const esp_cam_motor_format_t bu64754_format_info[] = {
     {
         .name = "DIRECT_mode",
         .mode = ESP_CAM_MOTOR_DIRECT_MODE,
@@ -202,27 +130,27 @@ static const esp_cam_motor_format_t dw9807_format_info[] = {
              * about one frame; raise it if the AF result comes out inconsistent
              * between runs on the same scene.
              */
-            .period_in_us = DW9807_PERIOD_IN_US,
+            .period_in_us = BU64754_PERIOD_IN_US,
             .codes_per_step = 1,
         },
-        .init_position = DW9807_INIT_POS,
+        .init_position = BU64754_INIT_POS,
         .regs = NULL,
         .regs_size = 0,
         .reserved = NULL,
     },
 };
 
-static esp_err_t dw9807_query_para_desc(esp_cam_motor_device_t *dev, esp_cam_motor_param_desc_t *qdesc)
+static esp_err_t bu64754_query_para_desc(esp_cam_motor_device_t *dev, esp_cam_motor_param_desc_t *qdesc)
 {
     esp_err_t ret = ESP_OK;
 
     switch (qdesc->id) {
     case ESP_CAM_MOTOR_POSITION_CODE:
         qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_NUMBER;
-        qdesc->number.minimum = DW9807_MIN_POS;
-        qdesc->number.maximum = DW9807_MAX_POS;
+        qdesc->number.minimum = BU64754_MIN_POS;
+        qdesc->number.maximum = BU64754_MAX_POS;
         qdesc->number.step = 1;
-        qdesc->default_value = DW9807_INIT_POS;
+        qdesc->default_value = BU64754_INIT_POS;
         break;
     case ESP_CAM_MOTOR_MOVING_START_TIME:
         qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_U8;
@@ -237,7 +165,7 @@ static esp_err_t dw9807_query_para_desc(esp_cam_motor_device_t *dev, esp_cam_mot
     return ret;
 }
 
-static esp_err_t dw9807_get_para_value(esp_cam_motor_device_t *dev, uint32_t id, void *arg, size_t size)
+static esp_err_t bu64754_get_para_value(esp_cam_motor_device_t *dev, uint32_t id, void *arg, size_t size)
 {
     esp_err_t ret = ESP_OK;
 
@@ -263,14 +191,14 @@ static esp_err_t dw9807_get_para_value(esp_cam_motor_device_t *dev, uint32_t id,
     return ret;
 }
 
-static esp_err_t dw9807_set_para_value(esp_cam_motor_device_t *dev, uint32_t id, const void *arg, size_t size)
+static esp_err_t bu64754_set_para_value(esp_cam_motor_device_t *dev, uint32_t id, const void *arg, size_t size)
 {
     esp_err_t ret = ESP_OK;
 
     switch (id) {
     case ESP_CAM_MOTOR_POSITION_CODE:
         ESP_RETURN_ON_FALSE(arg && size >= sizeof(int32_t), ESP_ERR_INVALID_ARG, TAG, "para size err");
-        ret = dw9807_set_pos_code(dev, *(const int32_t *)arg);
+        ret = bu64754_set_pos_code(dev, *(const int32_t *)arg);
         break;
     default:
         ESP_LOGE(TAG, "set id=%" PRIx32 " is not supported", id);
@@ -281,43 +209,28 @@ static esp_err_t dw9807_set_para_value(esp_cam_motor_device_t *dev, uint32_t id,
     return ret;
 }
 
-static esp_err_t dw9807_query_support_formats(esp_cam_motor_device_t *dev, esp_cam_motor_fmt_array_t *formats)
+static esp_err_t bu64754_query_support_formats(esp_cam_motor_device_t *dev, esp_cam_motor_fmt_array_t *formats)
 {
     ESP_CAM_SENSOR_NULL_POINTER_CHECK(TAG, dev);
     ESP_CAM_SENSOR_NULL_POINTER_CHECK(TAG, formats);
 
-    formats->count = ARRAY_SIZE(dw9807_format_info);
-    formats->fmt_array = &dw9807_format_info[0];
+    formats->count = ARRAY_SIZE(bu64754_format_info);
+    formats->fmt_array = &bu64754_format_info[0];
 
     return ESP_OK;
 }
 
-static esp_err_t dw9807_set_format(esp_cam_motor_device_t *dev, const esp_cam_motor_format_t *format)
+static esp_err_t bu64754_set_format(esp_cam_motor_device_t *dev, const esp_cam_motor_format_t *format)
 {
     ESP_CAM_SENSOR_NULL_POINTER_CHECK(TAG, dev);
 
     if (format == NULL) {
-        format = &dw9807_format_info[0];
-    }
-
-    const uint8_t *regs = format->regs;
-    for (int i = 0; i + 1 < format->regs_size; i += 2) {
-        if (dw9807_write_reg(dev->sccb_handle, regs[i], regs[i + 1]) != ESP_OK) {
-            ESP_LOGE(TAG, "failed to write format regs");
-            return ESP_CAM_MOTOR_ERR_FAILED_SET_FORMAT;
-        }
+        format = &bu64754_format_info[0];
     }
 
     dev->cur_format = format;
 
-    /*
-     * Park the lens at the format's init position rather than just recording it.
-     * Out of reset the DAC is at 0, which holds the lens hard against its rest
-     * stop - past infinity, and out of focus at every distance. Frames captured
-     * before the AF loop converges come from wherever the lens actually is, so
-     * it should start somewhere usable.
-     */
-    if (dw9807_set_pos_code(dev, format->init_position) != ESP_OK) {
+    if (bu64754_set_pos_code(dev, format->init_position) != ESP_OK) {
         ESP_LOGE(TAG, "failed to move to init position %d", format->init_position);
         return ESP_CAM_MOTOR_ERR_FAILED_SET_FORMAT;
     }
@@ -325,7 +238,7 @@ static esp_err_t dw9807_set_format(esp_cam_motor_device_t *dev, const esp_cam_mo
     return ESP_OK;
 }
 
-static esp_err_t dw9807_get_format(esp_cam_motor_device_t *dev, esp_cam_motor_format_t *format)
+static esp_err_t bu64754_get_format(esp_cam_motor_device_t *dev, esp_cam_motor_format_t *format)
 {
     ESP_CAM_SENSOR_NULL_POINTER_CHECK(TAG, dev);
     ESP_CAM_SENSOR_NULL_POINTER_CHECK(TAG, format);
@@ -358,7 +271,7 @@ static esp_err_t dw9807_hw_power_on(esp_cam_motor_device_t *dev, bool en)
     return ESP_OK;
 }
 
-static esp_err_t dw9807_priv_ioctl(esp_cam_motor_device_t *dev, uint32_t cmd, void *arg)
+static esp_err_t bu64754_priv_ioctl(esp_cam_motor_device_t *dev, uint32_t cmd, void *arg)
 {
     ESP_CAM_SENSOR_NULL_POINTER_CHECK(TAG, dev);
     ESP_CAM_SENSOR_NULL_POINTER_CHECK(TAG, arg);
@@ -367,15 +280,15 @@ static esp_err_t dw9807_priv_ioctl(esp_cam_motor_device_t *dev, uint32_t cmd, vo
     case ESP_CAM_MOTOR_IOC_HW_POWER_ON:
         return dw9807_hw_power_on(dev, *(int *)arg);
     case ESP_CAM_MOTOR_IOC_SW_STANDBY:
-        return *(int *)arg ? dw9807_standby(dev) : dw9807_active(dev);
+        return *(int *)arg ? bu64754_standby(dev) : bu64754_active(dev);
     case ESP_CAM_MOTOR_IOC_S_REG: {
         esp_cam_motor_reg_val_t *rv = (esp_cam_motor_reg_val_t *)arg;
-        return dw9807_write_reg(dev->sccb_handle, (uint8_t)rv->regaddr, (uint8_t)rv->value);
+        return bu64754_write_reg(dev->sccb_handle, (uint8_t)rv->regaddr, (uint16_t)rv->value);
     }
     case ESP_CAM_MOTOR_IOC_G_REG: {
         esp_cam_motor_reg_val_t *rv = (esp_cam_motor_reg_val_t *)arg;
-        uint8_t val = 0;
-        esp_err_t ret = dw9807_read_reg(dev->sccb_handle, (uint8_t)rv->regaddr, &val);
+        uint16_t val = 0;
+        esp_err_t ret = bu64754_read_reg(dev->sccb_handle, (uint8_t)rv->regaddr, &val);
         rv->value = val;
         return ret;
     }
@@ -384,9 +297,9 @@ static esp_err_t dw9807_priv_ioctl(esp_cam_motor_device_t *dev, uint32_t cmd, vo
     }
 }
 
-static esp_err_t dw9807_delete(esp_cam_motor_device_t *dev)
+static esp_err_t bu64754_delete(esp_cam_motor_device_t *dev)
 {
-    ESP_LOGD(TAG, "del dw9807 (%p)", dev);
+    ESP_LOGD(TAG, "del bu64754 (%p)", dev);
     if (dev) {
         /*
          * Free only - do NOT touch the bus here. It is tempting to retract the
@@ -409,19 +322,18 @@ static esp_err_t dw9807_delete(esp_cam_motor_device_t *dev)
 }
 
 static const esp_cam_motor_ops_t dw9807_ops = {
-    .query_para_desc = dw9807_query_para_desc,
-    .get_para_value = dw9807_get_para_value,
-    .set_para_value = dw9807_set_para_value,
-    .query_support_formats = dw9807_query_support_formats,
-    .set_format = dw9807_set_format,
-    .get_format = dw9807_get_format,
-    .priv_ioctl = dw9807_priv_ioctl,
-    .del = dw9807_delete,
+    .query_para_desc = bu64754_query_para_desc,
+    .get_para_value = bu64754_get_para_value,
+    .set_para_value = bu64754_set_para_value,
+    .query_support_formats = bu64754_query_support_formats,
+    .set_format = bu64754_set_format,
+    .get_format = bu64754_get_format,
+    .priv_ioctl = bu64754_priv_ioctl,
+    .del = bu64754_delete,
 };
 
-esp_cam_motor_device_t *dw9807_detect(esp_cam_motor_config_t *config)
+esp_cam_motor_device_t *bu64754_detect(esp_cam_motor_config_t *config)
 {
-    uint8_t status = 0;
     esp_cam_motor_device_t *dev;
 
     if (config == NULL) {
@@ -446,40 +358,20 @@ esp_cam_motor_device_t *dw9807_detect(esp_cam_motor_config_t *config)
         goto err;
     }
 
-    /*
-     * The DW9807 has no chip-ID register, so presence is established by the bus
-     * itself: bringing CTL out of power-down has to be acknowledged. If nothing
-     * is at 0x0c the transfer NACKs and we bail out here.
-     */
-    if (dw9807_write_reg(dev->sccb_handle, DW9807_REG_CTL, DW9807_CTL_ACTIVE) != ESP_OK) {
-        ESP_LOGD(TAG, "no device answered at 0x%02x", DW9807_SCCB_ADDR);
+    if (bu64754_active(dev) != ESP_OK) {
+        ESP_LOGD(TAG, "no device answered at 0x%02x", BU64754_SCCB_ADDR);
         goto err;
     }
+
     vTaskDelay(pdMS_TO_TICKS(DW9807_POWER_UP_TIME_MS));
 
-    /*
-     * Weak second check, to catch a *different* chip that happens to live at
-     * 0x0c: an idle DW9807 reads status as 0x00, and its reserved bits are
-     * always clear. Logged rather than silently assumed, because if this ever
-     * trips on real hardware the raw value is the thing worth knowing.
-     */
-    if (dw9807_read_reg(dev->sccb_handle, DW9807_REG_STATUS, &status) != ESP_OK) {
-        ESP_LOGE(TAG, "device at 0x%02x will not answer a register read", DW9807_SCCB_ADDR);
-        goto err;
-    }
-    if (status & DW9807_STATUS_RESERVED) {
-        ESP_LOGE(TAG, "device at 0x%02x is not a DW9807 (status=0x%02x, reserved bits set)",
-                 DW9807_SCCB_ADDR, status);
-        goto err;
-    }
-
-    if (dw9807_set_format(dev, NULL) != ESP_OK) {
+    if (bu64754_set_format(dev, NULL) != ESP_OK) {
         ESP_LOGE(TAG, "failed to set default format");
         goto err;
     }
 
-    ESP_LOGI(TAG, "detected DW9807 VCM at 0x%02x, lens parked at code %d (range %d..%d)",
-             DW9807_SCCB_ADDR, dev->current_position, DW9807_MIN_POS, DW9807_MAX_POS);
+    ESP_LOGI(TAG, "detected BU64754 VCM at 0x%02x, lens parked at code %d (range %d..%d)",
+             BU64754_SCCB_ADDR, dev->current_position, BU64754_MIN_POS, BU64754_MAX_POS);
 
     return dev;
 
@@ -490,9 +382,9 @@ err:
     return NULL;
 }
 
-#if CONFIG_CAM_MOTOR_DW9807_AUTO_DETECT
-ESP_CAM_MOTOR_DETECT_FN(dw9807_detect, NULL, DW9807_SCCB_ADDR)
+#if CONFIG_CAM_MOTOR_BU64754_AUTO_DETECT
+ESP_CAM_MOTOR_DETECT_FN(bu64754_detect, NULL, BU64754_SCCB_ADDR)
 {
-    return dw9807_detect(config);
+    return bu64754_detect(config);
 }
 #endif
