@@ -695,7 +695,6 @@ static bool capture_window(camera_session_t *camera, int window_num)
     const uint32_t w = camera->width;
     const uint32_t h = camera->height;
 
-    ESP_LOGI(TAG, "warming up for %d s...", AIM_SECONDS);
     ESP_LOGI(TAG, "   t (ms) | luma | exp | gain_idx");
 
     /*
@@ -703,7 +702,6 @@ static bool capture_window(camera_session_t *camera, int window_num)
      * gain, and white balance are fixed and independent of the selected crop.
      */
     uint32_t t_start = esp_log_timestamp();
-    uint32_t t_end = t_start + AIM_SECONDS * 1000;
     uint32_t luma_prev = UINT32_MAX;
     int exp_prev = -2, gain_prev = -2;   /* -1 is "no such control", so start outside it */
     uint32_t frames_seen = 0;
