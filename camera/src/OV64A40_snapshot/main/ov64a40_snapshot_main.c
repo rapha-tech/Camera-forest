@@ -69,12 +69,6 @@
 #define OUT_PATH            SD_MOUNT_POINT "/ov64a40.bmp"
 
 /*
- * Warm-up time before selecting the keeper frame. Fixed imaging controls are
- * applied independently of this delay.
- */
-#define AIM_SECONDS         2
-
-/*
  * Shared manual settings for every mosaic tile. Exposure is in sensor lines,
  * sensor gain is the driver's menu index, and ISP white-balance gains are
  * multipliers (1.0 is neutral).
@@ -126,15 +120,6 @@
 #define WINDOW_INPUT_TIMEOUT_MS 5000
 #define TEST_PATTERN        0
 
-/*
- * POISON_BUFFERS: fill each capture buffer with a known byte before streaming
- * and count how much survives. A frame that comes back ~100% poison means
- * nothing was DMA'd into it and the "photo" is untouched PSRAM - which is worth
- * being able to prove, because untouched PSRAM has a mid-scale byte average
- * that is easy to mistake for a real mid-exposure frame.
- */
-#define POISON_BUFFERS      0
-#define POISON_BYTE         0xA5
 
 #define CAM_DEV_PATH        ESP_VIDEO_MIPI_CSI_DEVICE_NAME
 #define BUFFER_COUNT        2
@@ -672,11 +657,6 @@ static bool camera_session_init(camera_session_t *camera)
             goto fail;
         }
         camera->buffer_len[i] = b.length;
-#if POISON_BUFFERS
-        memset(camera->buffer[i], POISON_BYTE, b.length);
-        ESP_ERROR_CHECK(esp_cache_msync(camera->buffer[i], b.length,
-                                        ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED));
-#endif
         if (ioctl(camera->fd, VIDIOC_QBUF, &b) != 0) {
             ESP_LOGE(TAG, "queueing capture buffer %d failed: errno=%d", i, errno);
             goto fail;
@@ -796,23 +776,6 @@ static bool capture_window(camera_session_t *camera, int window_num)
     ESP_LOGI(TAG, "keeper frame luma=%" PRIu32 ", exposure=%d lines, gain index=%d",
              frame_luma(camera->buffer[buf.index], w, h),
              ctrl_get(fd, V4L2_CID_EXPOSURE), ctrl_get(fd, V4L2_CID_GAIN));
-
-#if POISON_BUFFERS
-    {
-        const uint8_t *p = camera->buffer[buf.index];
-        uint32_t n = camera->buffer_len[buf.index], untouched = 0;
-        for (uint32_t i = 0; i < n; i++) {
-            if (p[i] == POISON_BYTE) {
-                untouched++;
-            }
-        }
-        uint32_t pct = (uint32_t)((uint64_t)untouched * 100 / n);
-        ESP_LOGI(TAG, "poison check: %" PRIu32 "%% of the buffer still reads 0x%02x", pct, POISON_BYTE);
-        if (pct > 90) {
-            ESP_LOGE(TAG, "the capture path wrote (almost) nothing - this is stale memory, not a photo");
-        }
-    }
-#endif
     {
         const uint8_t *frame = stage_frame(fd, &buf, w, h, camera->buffer,
                                            &keeper_requeued);
