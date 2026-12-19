@@ -45,6 +45,7 @@
 #include "driver/usb_serial_jtag.h"
 
 #include "imx_serial_img.h"
+#include "masks.h"
 
 /* ---- Camera pins (Waveshare ESP32-P4-WIFI6) ----------------------------- */
 #define CAM_SCCB_I2C_PORT   0
