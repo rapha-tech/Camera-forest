@@ -423,19 +423,19 @@ static esp_err_t save_bmp565(const char *path, const uint8_t *rgb565, uint32_t w
  * components/imx_serial_img, so the examples cannot drift apart on them. Short
  * version, since it is what the receiver keys on:
  *
- *   IMGSTART name=<n> fmt=<jpeg|rgb565> w=<w> h=<h> len=<N> crc32=<hex>
+ *   IMGSTART name=<n> fmt=<jpeg|rgb888> w=<w> h=<h> len=<N> crc32=<hex>
  *   <exactly N raw bytes>
  *   IMGEND
  */
-static esp_err_t serial_send_jpeg(const char *name, const uint8_t *rgb565, uint32_t w, uint32_t h)
+static esp_err_t serial_send_jpeg(const char *name, const uint8_t *rgb888, uint32_t w, uint32_t h)
 {
     jpeg_encoder_handle_t enc = NULL;
     jpeg_encode_engine_cfg_t eng = { .timeout_ms = 5000 };
     esp_err_t ret = jpeg_new_encoder_engine(&eng, &enc);
     ESP_RETURN_ON_ERROR(ret, TAG, "jpeg engine");
 
-    /* Worst case a JPEG can exceed a naive guess, so allow half the raw size. */
-    size_t cap = w * h;
+    /* Worst case a JPEG can exceed a naive guess, so allow 2/3 of the raw size. */
+    size_t cap = w * h * 2;
     jpeg_encode_memory_alloc_cfg_t mem = { .buffer_direction = JPEG_ENC_ALLOC_OUTPUT_BUFFER };
     size_t out_alloc = 0;
     uint8_t *out = jpeg_alloc_encoder_mem(cap, &mem, &out_alloc);
@@ -454,16 +454,16 @@ static esp_err_t serial_send_jpeg(const char *name, const uint8_t *rgb565, uint3
     jpeg_encode_cfg_t cfg = {
         .width = w,
         .height = h,
-        .src_type = JPEG_ENCODE_IN_FORMAT_RGB565,
+        .src_type = JPEG_ENCODE_IN_FORMAT_RGB888,
         .sub_sample = JPEG_DOWN_SAMPLING_YUV422,
         .image_quality = JPEG_QUALITY,
     };
     uint32_t out_len = 0;
     uint32_t t0 = esp_log_timestamp();
-    ret = jpeg_encoder_process(enc, &cfg, rgb565, w * h * 2, out, out_alloc, &out_len);
+    ret = jpeg_encoder_process(enc, &cfg, rgb888, w * h * 3, out, out_alloc, &out_len);
     if (ret == ESP_OK) {
         ESP_LOGI(TAG, "JPEG q%d: %" PRIu32 " -> %" PRIu32 " bytes in %" PRIu32 " ms",
-                 JPEG_QUALITY, w * h * 2, out_len, esp_log_timestamp() - t0);
+                 JPEG_QUALITY, w * h * 3, out_len, esp_log_timestamp() - t0);
         ret = imx_serial_send_blob(name, "jpeg", w, h, out, out_len, NULL);
     } else {
         ESP_LOGE(TAG, "JPEG encode failed: %s", esp_err_to_name(ret));
@@ -509,7 +509,7 @@ static const uint8_t *stage_frame(int fd, struct v4l2_buffer *buf, uint32_t w, u
                                   uint8_t **buffer, bool *buffer_requeued)
 {
     *buffer_requeued = false;
-    size_t len = (size_t)w * h * 2;
+    size_t len = (size_t)w * h * 3;
     if (!s_stage) {
         s_stage = heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
@@ -660,28 +660,28 @@ static bool configure_capture_automation(capture_mode_t mode, int isp_fd)
 }
 
 /*
- * Mean luma of the frame, on a 0-255 scale, from the RGB565 buffer.
+ * Mean luma of the frame, on a 0-255 scale, from the RGB888 buffer.
  *
  * Rec.601 weights on the expanded channels. Subsampled to a few thousand pixels
  * because this runs once per frame during warm-up and only needs to be
  * consistent enough to diagnose the capture.
  */
-static uint32_t frame_luma(const uint8_t *rgb565, uint32_t w, uint32_t h)
+static uint32_t frame_luma(const uint8_t *rgb888, uint32_t w, uint32_t h)
 {
-    const uint16_t *px = (const uint16_t *)rgb565;
     uint32_t n = w * h;
     uint32_t step = n > 4096 ? n / 4096 : 1;
     uint64_t sum = 0;
     uint32_t cnt = 0;
 
     for (uint32_t i = 0; i < n; i += step) {
-        uint16_t p = px[i];
-        uint32_t r = ((p >> 11) & 0x1f) << 3;
-        uint32_t g = ((p >> 5) & 0x3f) << 2;
-        uint32_t b = (p & 0x1f) << 3;
+        const uint8_t *p = &rgb888[i * 3];
+        uint32_t r = p[0];
+        uint32_t g = p[1];
+        uint32_t b = p[2];
         sum += (r * 299 + g * 587 + b * 114) / 1000;
         cnt++;
     }
+
     return cnt ? (uint32_t)(sum / cnt) : 0;
 }
 
@@ -813,6 +813,21 @@ static bool camera_session_init(camera_session_t *camera, capture_mode_t mode)
         ESP_LOGE(TAG, "reading camera format failed: errno=%d", errno);
         goto fail;
     }
+
+    // Request RGB888
+    fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_RGB24;
+
+    if (ioctl(camera->fd, VIDIOC_S_FMT, &fmt) != 0) {
+        ESP_LOGE(TAG, "Failed to set RGB888 format");
+        goto fail;
+    }
+
+    // Read back negotiated format
+    if (ioctl(camera->fd, VIDIOC_G_FMT, &fmt) != 0) {
+        ESP_LOGE(TAG, "Failed to read negotiated format");
+        goto fail;
+    }
+
     camera->width = fmt.fmt.pix.width;
     camera->height = fmt.fmt.pix.height;
     uint32_t fourcc = fmt.fmt.pix.pixelformat;
@@ -820,8 +835,8 @@ static bool camera_session_init(camera_session_t *camera, capture_mode_t mode)
              camera->width, camera->height, (char)(fourcc & 0xff),
              (char)((fourcc >> 8) & 0xff), (char)((fourcc >> 16) & 0xff),
              (char)((fourcc >> 24) & 0xff), fourcc);
-    if (fourcc != V4L2_PIX_FMT_RGB565) {
-        ESP_LOGE(TAG, "expected RGB565 from the ISP - the frame below will be garbage");
+    if (fourcc != V4L2_PIX_FMT_RGB24) {
+        ESP_LOGE(TAG, "RGB888 not supported by negotiated pipeline");
     }
 
     struct v4l2_requestbuffers req = {
@@ -1019,7 +1034,7 @@ static bool capture_window(camera_session_t *camera, capture_mode_t mode, int wi
 
 
     ESP_LOGI(TAG, "captured frame: bytesused=%" PRIu32 " (expected %" PRIu32 ")",
-             buf.bytesused, w * h * 2);
+             buf.bytesused, w * h * 3);
     {
         const uint8_t *frame = stage_frame(fd, &buf, w, h, camera->buffer,
                                            &keeper_requeued);

@@ -94,7 +94,7 @@
  * IMAGE_OUT_SD keeps a BMP-to-card path as a fallback for when the host end is
  * unavailable. Off by default; it costs ~8 s per frame.
  */
-#define IMAGE_OUT_SERIAL    1
+#define IMAGE_OUT_SERIAL    0
 #define IMAGE_OUT_SD        0
 
 /*
@@ -136,6 +136,189 @@ typedef enum {
 #define FRAME_WAIT_MS       2000
 
 static const char *TAG = "ov64a40_image_processing";
+
+#define TILE_W          1156
+#define TILE_H          992
+#define N_TILES         56
+
+/* blob layout: 'TMSK', n_tiles, n_masks, n_lines (16 B), then tiles, masks, lines */
+typedef struct {
+    uint32_t line_offset;
+    uint16_t n_lines;
+    uint16_t tree_id;
+} mask_t;
+
+typedef struct {
+    uint16_t mask_offset;
+    uint16_t n_masks;
+} tile_t;
+
+typedef struct {
+    uint32_t r[256];
+    uint32_t g[256];
+    uint32_t b[256];
+} hist_t;     
+
+#define LINE_X(l)    ((l) & 0x7FF)
+#define LINE_Y(l)    (((l) >> 11) & 0x3FF)
+#define LINE_LEN(l)  ((l) >> 21)
+
+static uint8_t*        s_blob;
+static const tile_t*   s_tiles;
+static const mask_t*   s_masks;
+static const uint32_t* s_lines;
+static uint32_t        s_n_masks;
+static hist_t*         s_hist;
+static uint32_t        s_n_trees;
+static uint64_t        s_tiles_done;
+
+static bool masks_load(void)
+{
+    s_blob = (uint8_t *)masks_bin;              /* in flash, never freed */
+    const size_t size = MASKS_BIN_LEN;
+    if (size < 16) {
+        ESP_LOGE(TAG, "masks blob too small");
+        s_blob = NULL;
+        return false;
+    }
+
+    uint32_t hdr[4];
+    memcpy(hdr, s_blob, sizeof(hdr));
+    uint32_t n_tiles = hdr[1], n_masks = hdr[2], n_lines = hdr[3];
+    if (memcmp(s_blob, "TMSK", 4) != 0 || n_tiles != N_TILES) {
+        ESP_LOGE(TAG, "bad masks header");
+        s_blob = NULL;
+        return false;
+    }
+    size_t expected = 16 + 4 * (size_t)n_tiles + 8 * (size_t)n_masks + 4 * (size_t)n_lines;
+    if (size < expected) {
+        ESP_LOGE(TAG, "masks blob truncated");
+        s_blob = NULL;
+        return false;
+    }
+
+    s_tiles = (const tile_t *)(s_blob + 16);
+    s_masks = (const mask_t *)(s_blob + 16 + 4 * n_tiles);
+    s_lines = (const uint32_t *)(s_blob + 16 + 4 * n_tiles + 8 * n_masks);
+    s_n_masks = n_masks;
+
+    /* Validate once so the hot loop needs no bounds checks. */
+    uint32_t max_id = 0;
+    for (uint32_t t = 0; t < n_tiles; t++) {
+        if ((uint32_t)s_tiles[t].mask_offset + s_tiles[t].n_masks > n_masks) {
+            ESP_LOGE(TAG, "tile %u: mask range out of bounds", (unsigned)t);
+            goto fail;
+        }
+    }
+    for (uint32_t k = 0; k < n_masks; k++) {
+        const mask_t *m = &s_masks[k];
+        if (m->line_offset + m->n_lines > n_lines) {
+            ESP_LOGE(TAG, "mask %u: line range out of bounds", (unsigned)k);
+            goto fail;
+        }
+        if (m->tree_id > max_id) max_id = m->tree_id;
+        for (uint32_t i = 0; i < m->n_lines; i++) {
+            uint32_t l = s_lines[m->line_offset + i];
+            if (LINE_Y(l) >= TILE_H || LINE_LEN(l) == 0 || LINE_X(l) + LINE_LEN(l) > TILE_W) {
+                ESP_LOGE(TAG, "mask %u line %u invalid", (unsigned)k, (unsigned)i);
+                goto fail;
+            }
+        }
+    }
+
+    s_n_trees = n_masks ? max_id + 1 : 0;
+    s_hist = heap_caps_calloc(s_n_trees ? s_n_trees : 1, sizeof(hist_t),
+                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_hist) {
+        ESP_LOGE(TAG, "no PSRAM for %u histograms", (unsigned)s_n_trees);
+        goto fail;
+    }
+    s_tiles_done = 0;
+    ESP_LOGI(TAG, "masks loaded: %u tiles, %u masks, %u lines, %u trees",
+             (unsigned)n_tiles, (unsigned)n_masks, (unsigned)n_lines, (unsigned)s_n_trees);
+    return true;
+
+fail:
+    heap_caps_free(s_blob);
+    s_blob = NULL;
+    return false;
+}
+
+static void hist_dump_and_reset(void)
+{
+    printf("HIST_BEGIN trees=%u bins=r32,g64,b32\n", (unsigned)s_n_trees);
+    for (uint32_t t = 0; t < s_n_trees; t++) {
+        const hist_t *h = &s_hist[t];
+        printf("HIST,%u", (unsigned)t);
+        for (int i = 0; i < 255; i++) printf(",%u", (unsigned)h->r[i]);
+        for (int i = 0; i < 255; i++) printf(",%u", (unsigned)h->g[i]);
+        for (int i = 0; i < 255; i++) printf(",%u", (unsigned)h->b[i]);
+        printf("\n");
+    }
+    printf("HIST_END\n");
+    fflush(stdout);
+    memset(s_hist, 0, (size_t)s_n_trees * sizeof(hist_t));
+    s_tiles_done = 0;
+}
+
+/* Accumulate every mask of one tile from an RGB888 frame of exactly TILE_W x TILE_H. */
+static void hist_process_frame(const uint8_t *rgb888, uint32_t w, uint32_t h, int tile_idx)
+{
+    if (!s_blob || !rgb888 || tile_idx < 0 || tile_idx >= N_TILES) {
+        return;
+    }
+
+    if (w != TILE_W || h != TILE_H) {
+        ESP_LOGE(TAG, "frame is %ux%u, masks expect %dx%d - histograms skipped",
+                 (unsigned)w, (unsigned)h, TILE_W, TILE_H);
+        return;
+    }
+
+    uint32_t t0 = esp_log_timestamp();
+    const tile_t tile = s_tiles[tile_idx];
+
+    for (uint32_t k = tile.mask_offset;
+         k < (uint32_t)tile.mask_offset + tile.n_masks;
+         k++) {
+
+        const mask_t *masks = &s_masks[k];
+        const uint32_t *lines = &s_lines[masks->line_offset];
+
+        hist_t *hist = &s_hist[masks->tree_id];
+
+        for (uint32_t i = 0; i < masks->n_lines; i++) {
+            uint32_t line = lines[i];
+
+            uint32_t y = LINE_Y(line);
+            uint32_t x = LINE_X(line);
+            uint32_t n = LINE_LEN(line);
+
+            const uint8_t *p = rgb888 + ((y * TILE_W + x) * 3);
+
+            // directly increment the pointer
+            for (uint32_t j = 0; j < n; j++, p += 3) {
+                uint8_t r = p[0];
+                uint8_t g = p[1];
+                uint8_t b = p[2];
+
+                hist->r[r]++;
+                hist->g[g]++;
+                hist->b[b]++;
+            }
+        }
+    }
+
+    s_tiles_done |= 1ULL << tile_idx;
+
+    ESP_LOGI(TAG, "tile %d: %u masks histogrammed in %u ms (%d/%d tiles)",
+             tile_idx, (unsigned)tile.n_masks,
+             (unsigned)(esp_log_timestamp() - t0),
+             __builtin_popcountll(s_tiles_done), N_TILES);
+
+    if (s_tiles_done == (1ULL << N_TILES) - 1) {
+        hist_dump_and_reset();
+    }
+}
 
 static bool read_console_line(const char *prompt, char *line, size_t line_size,
                               uint32_t timeout_ms, bool timeout_is_empty,
@@ -424,19 +607,19 @@ static esp_err_t save_bmp565(const char *path, const uint8_t *rgb565, uint32_t w
  * components/imx_serial_img, so the examples cannot drift apart on them. Short
  * version, since it is what the receiver keys on:
  *
- *   IMGSTART name=<n> fmt=<jpeg|rgb565> w=<w> h=<h> len=<N> crc32=<hex>
+ *   IMGSTART name=<n> fmt=<jpeg|rgb888> w=<w> h=<h> len=<N> crc32=<hex>
  *   <exactly N raw bytes>
  *   IMGEND
  */
-static esp_err_t serial_send_jpeg(const char *name, const uint8_t *rgb565, uint32_t w, uint32_t h)
+static esp_err_t serial_send_jpeg(const char *name, const uint8_t *rgb888, uint32_t w, uint32_t h)
 {
     jpeg_encoder_handle_t enc = NULL;
     jpeg_encode_engine_cfg_t eng = { .timeout_ms = 5000 };
     esp_err_t ret = jpeg_new_encoder_engine(&eng, &enc);
     ESP_RETURN_ON_ERROR(ret, TAG, "jpeg engine");
 
-    /* Worst case a JPEG can exceed a naive guess, so allow half the raw size. */
-    size_t cap = w * h;
+    /* Worst case a JPEG can exceed a naive guess, so allow 2/3 of the raw size. */
+    size_t cap = w * h * 2;
     jpeg_encode_memory_alloc_cfg_t mem = { .buffer_direction = JPEG_ENC_ALLOC_OUTPUT_BUFFER };
     size_t out_alloc = 0;
     uint8_t *out = jpeg_alloc_encoder_mem(cap, &mem, &out_alloc);
@@ -455,16 +638,16 @@ static esp_err_t serial_send_jpeg(const char *name, const uint8_t *rgb565, uint3
     jpeg_encode_cfg_t cfg = {
         .width = w,
         .height = h,
-        .src_type = JPEG_ENCODE_IN_FORMAT_RGB565,
+        .src_type = JPEG_ENCODE_IN_FORMAT_RGB888,
         .sub_sample = JPEG_DOWN_SAMPLING_YUV422,
         .image_quality = JPEG_QUALITY,
     };
     uint32_t out_len = 0;
     uint32_t t0 = esp_log_timestamp();
-    ret = jpeg_encoder_process(enc, &cfg, rgb565, w * h * 2, out, out_alloc, &out_len);
+    ret = jpeg_encoder_process(enc, &cfg, rgb888, w * h * 3, out, out_alloc, &out_len);
     if (ret == ESP_OK) {
         ESP_LOGI(TAG, "JPEG q%d: %" PRIu32 " -> %" PRIu32 " bytes in %" PRIu32 " ms",
-                 JPEG_QUALITY, w * h * 2, out_len, esp_log_timestamp() - t0);
+                 JPEG_QUALITY, w * h * 3, out_len, esp_log_timestamp() - t0);
         ret = imx_serial_send_blob(name, "jpeg", w, h, out, out_len, NULL);
     } else {
         ESP_LOGE(TAG, "JPEG encode failed: %s", esp_err_to_name(ret));
@@ -510,7 +693,7 @@ static const uint8_t *stage_frame(int fd, struct v4l2_buffer *buf, uint32_t w, u
                                   uint8_t **buffer, bool *buffer_requeued)
 {
     *buffer_requeued = false;
-    size_t len = (size_t)w * h * 2;
+    size_t len = (size_t)w * h * 3;
     if (!s_stage) {
         s_stage = heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
@@ -661,28 +844,28 @@ static bool configure_capture_automation(capture_mode_t mode, int isp_fd)
 }
 
 /*
- * Mean luma of the frame, on a 0-255 scale, from the RGB565 buffer.
+ * Mean luma of the frame, on a 0-255 scale, from the RGB888 buffer.
  *
  * Rec.601 weights on the expanded channels. Subsampled to a few thousand pixels
  * because this runs once per frame during warm-up and only needs to be
  * consistent enough to diagnose the capture.
  */
-static uint32_t frame_luma(const uint8_t *rgb565, uint32_t w, uint32_t h)
+static uint32_t frame_luma(const uint8_t *rgb888, uint32_t w, uint32_t h)
 {
-    const uint16_t *px = (const uint16_t *)rgb565;
     uint32_t n = w * h;
     uint32_t step = n > 4096 ? n / 4096 : 1;
     uint64_t sum = 0;
     uint32_t cnt = 0;
 
     for (uint32_t i = 0; i < n; i += step) {
-        uint16_t p = px[i];
-        uint32_t r = ((p >> 11) & 0x1f) << 3;
-        uint32_t g = ((p >> 5) & 0x3f) << 2;
-        uint32_t b = (p & 0x1f) << 3;
+        const uint8_t *p = &rgb888[i * 3];
+        uint32_t r = p[0];
+        uint32_t g = p[1];
+        uint32_t b = p[2];
         sum += (r * 299 + g * 587 + b * 114) / 1000;
         cnt++;
     }
+
     return cnt ? (uint32_t)(sum / cnt) : 0;
 }
 
@@ -814,6 +997,21 @@ static bool camera_session_init(camera_session_t *camera, capture_mode_t mode)
         ESP_LOGE(TAG, "reading camera format failed: errno=%d", errno);
         goto fail;
     }
+    
+    // Request RGB888
+    fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_RGB24;
+
+    if (ioctl(camera->fd, VIDIOC_S_FMT, &fmt) != 0) {
+        ESP_LOGE(TAG, "Failed to set RGB888 format");
+        goto fail;
+    }
+
+    // Read back negotiated format
+    if (ioctl(camera->fd, VIDIOC_G_FMT, &fmt) != 0) {
+        ESP_LOGE(TAG, "Failed to read negotiated format");
+        goto fail;
+    }
+
     camera->width = fmt.fmt.pix.width;
     camera->height = fmt.fmt.pix.height;
     uint32_t fourcc = fmt.fmt.pix.pixelformat;
@@ -821,8 +1019,8 @@ static bool camera_session_init(camera_session_t *camera, capture_mode_t mode)
              camera->width, camera->height, (char)(fourcc & 0xff),
              (char)((fourcc >> 8) & 0xff), (char)((fourcc >> 16) & 0xff),
              (char)((fourcc >> 24) & 0xff), fourcc);
-    if (fourcc != V4L2_PIX_FMT_RGB565) {
-        ESP_LOGE(TAG, "expected RGB565 from the ISP - the frame below will be garbage");
+    if (fourcc != V4L2_PIX_FMT_RGB24) {
+        ESP_LOGE(TAG, "RGB888 not supported by negotiated pipeline");
     }
 
     struct v4l2_requestbuffers req = {
@@ -889,6 +1087,7 @@ fail:
 
 static bool capture_window(camera_session_t *camera, capture_mode_t mode, int window_num)
 {
+    const int captured_window = window_num;
     bool capture_succeeded = false;
     bool keeper_requeued = false;
     bool keeper_dequeued = false;
@@ -1020,10 +1219,13 @@ static bool capture_window(camera_session_t *camera, capture_mode_t mode, int wi
 
 
     ESP_LOGI(TAG, "captured frame: bytesused=%" PRIu32 " (expected %" PRIu32 ")",
-             buf.bytesused, w * h * 2);
+             buf.bytesused, w * h * 3);
     {
         const uint8_t *frame = stage_frame(fd, &buf, w, h, camera->buffer,
                                            &keeper_requeued);
+        if (mode == CAPTURE_MODE_WINDOW) {
+            hist_process_frame(frame, w, h, captured_window);
+        }
 #if IMAGE_OUT_SERIAL
         const char *name = mode == CAPTURE_MODE_FULL_RESOLUTION
                            ? "ov64a40_1920x1080" FLIP_SUFFIX
@@ -1083,6 +1285,11 @@ void app_main(void)
         capture_window(&camera, mode, 0);
         camera_session_deinit(&camera);
         return;
+    }
+    else{ // if mode == CAPTURE_MODE_WINDOW
+        if (!masks_load()) {
+            ESP_LOGE(TAG, "masks not loaded");
+        }
     }
 
     for (;;) {
