@@ -80,7 +80,7 @@
 
 #define FOCUS_POS 462
 
-#define AIM_MS 200
+#define AIM_MS 5*1000
 
 /*
  * Where captured frames go.

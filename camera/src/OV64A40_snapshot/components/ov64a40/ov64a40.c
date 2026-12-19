@@ -155,14 +155,10 @@ static const uint16_t ov64a40_ana_gain_code_map[] = {
     0x014A, 0x0167, 0x0186, 0x01A8, 0x01CE, 0x01F7,
     0x0225, 0x0257, 0x028F, 0x02CD, 0x0312, 0x035E,
     0x03B3, 0x0412, 0x047C, 0x04F3, 0x0578, 0x060D,
-    0x06B4, 0x0770, 0x0843, 0x092F, 0x0A37, 0x0B5F,
-    0x0CA9, 0x0E1C, 0x0FBB, 0x118C, 0x1394, 0x17FF
+    0x06B4, 0x0770, 0x07ff
 };
 
-/* Index whose code (104) is the nearest entry to the gain this driver has
-   always written at set_format time, so the menu does not change the picture
-   the no-AE path produces. */
-#define IMX219_DEFAULT_GAIN_INDEX 9
+#define OV64A40_DEFAULT_GAIN_INDEX 0
 
 /* ------------------------------------------------------------------ */
 /* Bayer phase                                                         */
@@ -394,19 +390,7 @@ static esp_err_t ov64a40_set_orientation(esp_cam_sensor_device_t *dev, int hmirr
  */
 static uint32_t ov64a40_exposure_max(esp_cam_sensor_device_t *dev)
 {
-    uint32_t max = OV64A40_EXPOSURE_MAX;
-
-    if (dev->cur_format && dev->cur_format->isp_info) {
-        uint32_t vts = dev->cur_format->isp_info->isp_v1_info.vts;
-
-        if (vts > (OV64A40_EXPOSURE_MARGIN + OV64A40_EXPOSURE_MIN)) {
-            max = vts - OV64A40_EXPOSURE_MARGIN;
-        }
-
-    }
-
-    return max > OV64A40_EXPOSURE_MAX ?
-           OV64A40_EXPOSURE_MAX : max;
+    return OV64A40_EXPOSURE_MAX;
 }
 
 static uint32_t ov64a40_tline_ns(esp_cam_sensor_device_t *dev)
@@ -466,7 +450,7 @@ static esp_err_t ov64a40_set_gain_index(esp_cam_sensor_device_t *dev, uint32_t i
         gain = OV64A40_ANA_GAIN_MAX;
     }
     
-    esp_err_t ret = ov64a40_write16(dev->sccb_handle, OV64A40_REG_MEC_LONG_GAIN, gain);
+    esp_err_t ret = ov64a40_write16(dev->sccb_handle, OV64A40_REG_MEC_LONG_GAIN, gain << 1);
     if (ret == ESP_OK && dev->priv) {
         ((ov64a40_para_t *)dev->priv)->gain_index = index;
     }
@@ -487,7 +471,7 @@ static esp_err_t imx219_set_digital_gain(esp_cam_sensor_device_t *dev, uint32_t 
 
 static esp_err_t ov64a40_set_readout_window(esp_cam_sensor_device_t *dev, uint16_t n_window)
 {
-    uint32_t x_increment = n_window % 8;
+    uint32_t x_increment = 7 - n_window % 8;
     uint32_t y_increment = n_window / 8;
 
     uint32_t x = x_increment * WINDOW_WIDTH;
@@ -561,7 +545,7 @@ static esp_err_t ov64a40_query_para_desc(esp_cam_sensor_device_t *dev, esp_cam_s
         qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_ENUMERATION;
         qdesc->enumeration.count = ARRAY_SIZE(imx219_total_gain_val_map);
         qdesc->enumeration.elements = imx219_total_gain_val_map;
-        qdesc->default_value = IMX219_DEFAULT_GAIN_INDEX;
+        qdesc->default_value = OV64A40_DEFAULT_GAIN_INDEX;
         break;
     case ESP_CAM_SENSOR_ANGAIN:
         qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_NUMBER;
@@ -790,7 +774,7 @@ static esp_err_t ov64a40_set_format(esp_cam_sensor_device_t *dev, const esp_cam_
 
     /* Sensible default exposure so the first frames are not black. */
     ov64a40_set_exposure(dev, OV64A40_EXPOSURE_DEFAULT);
-    ov64a40_set_gain_index(dev, IMX219_DEFAULT_GAIN_INDEX);
+    ov64a40_set_gain_index(dev, OV64A40_DEFAULT_GAIN_INDEX);
 
     ESP_LOGI(TAG, "set format: %s", format->name);
     return ret;
