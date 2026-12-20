@@ -1,4 +1,0 @@
-dependencies:
-  espressif/esp_video: ^2.4
-  idf: '>=5.4'
-  espressif/esp_cam_sensor: ^2.4
