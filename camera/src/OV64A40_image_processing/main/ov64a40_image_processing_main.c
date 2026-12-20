@@ -246,7 +246,7 @@ fail:
 
 static void hist_dump_and_reset(void)
 {
-    printf("HIST_BEGIN trees=%u bins=r32,g64,b32\n", (unsigned)s_n_trees);
+    printf("HIST_BEGIN trees=%u bins=r256,g256,b256\n", (unsigned)s_n_trees);
     for (uint32_t t = 0; t < s_n_trees; t++) {
         const hist_t *h = &s_hist[t];
         printf("HIST,%u", (unsigned)t);
