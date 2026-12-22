@@ -18,21 +18,38 @@
 static const char *TAG = "INA260";
 
 // Task to read the sensor data
-void shtc3_read_task(void *pvParameters)
+void ina260_read_task(void *pvParameters)
 {
-    float temperature, humidity;
+    float current = 0.0f;
+    float voltage = 0.0f;
+    float power = 0.0f;
+
     esp_err_t err = ESP_OK;
-    shtc3_register_rw_t reg = SHTC3_REG_T_CSE_NM;
-    i2c_master_dev_handle_t shtc3_handle = (i2c_master_dev_handle_t)pvParameters;
+    i2c_master_dev_handle_t dev_handle =(i2c_master_dev_handle_t)pvParameters;
 
     while (1) {
-        err = shtc3_get_th(shtc3_handle, reg, &temperature, &humidity);
+        err = ina260_get_current(dev_handle, &current);
         if(err != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to read data from SHTC3 sensor");
+            ESP_LOGE(TAG, "Failed to read data from i2c sensor");
         } else {
-            ESP_LOGI(TAG, "Temperature: %.2f C, Humidity: %.2f %%", temperature, humidity);
+            ESP_LOGI(TAG, "Current: %.2f A",current);
         }
-        vTaskDelay(1000 / portTICK_PERIOD_MS);
+
+        err = ina260_get_power(dev_handle, &power);
+        if(err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to read data from i2c sensor");
+        } else {
+            ESP_LOGI(TAG, "power: %.2f W",power);
+        }
+
+        err = ina260_get_bus_voltage(dev_handle, &voltage);
+        if(err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to read data from i2c sensor");
+        } else {
+            ESP_LOGI(TAG, "voltage: %.2f V",voltage);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
 
@@ -63,47 +80,82 @@ i2c_master_bus_handle_t i2c_bus_init(gpio_num_t sda_io, gpio_num_t scl_io)
 
 void app_main(void)
 {
-    i2c_master_bus_handle_t bus_handle = i2c_bus_init(GPIO_NUM_7, GPIO_NUM_8);
-    
-    if (bus_handle == NULL) {
-        ESP_LOGE(TAG, "Failed to initialize I2C bus, aborting");
-        return;
-    }
-    
-    // Probe the sensor first to check if it is connected to the bus
-    esp_err_t err = i2c_master_probe(bus_handle, SHTC3_I2C_ADDR, 200);
+    // 1. Initialize I2C bus
+    i2c_master_bus_handle_t bus_handle =
+        i2c_bus_init(INA260_SDA_GPIO, INA260_SCL_GPIO);
 
-    if(err == ESP_OK) {
-        ESP_LOGI(TAG, "SHTC3 sensor found");
-        
-        // Create device handle
-        i2c_master_dev_handle_t shtc3_handle = shtc3_device_create(bus_handle, SHTC3_I2C_ADDR, CONFIG_SHTC3_I2C_CLK_SPEED_HZ);
-        if (shtc3_handle == NULL) {
-            ESP_LOGE(TAG, "Failed to create SHTC3 device");
-            return;
-        }
-        ESP_LOGI(TAG, "Sensor initialization success");
-        
-        // Read sensor ID
-        uint8_t sensor_id[2];
-        err = shtc3_get_id(shtc3_handle, sensor_id);
-        if(err == ESP_OK) {
-            ESP_LOGI(TAG, "Sensor ID: 0x%02x%02x", sensor_id[0], sensor_id[1]);
-            ESP_LOGI(TAG, "SHTC3 ID read successfully");
-            // Create task to continuously read sensor data, passing device handle as parameter
-            xTaskCreate(shtc3_read_task, "shtc3_read_task", 4096, (void *)shtc3_handle, 5, NULL);
-        } else {
-            ESP_LOGE(TAG, "Failed to read SHTC3 ID");
-            shtc3_device_delete(shtc3_handle);
-            return;
-        }
-    } else {
-        ESP_LOGE(TAG, "SHTC3 sensor not found");
+    if (bus_handle == NULL) {
+        ESP_LOGE(TAG, "Failed to initialize I2C bus");
         return;
     }
-    
-    // Keep the main task alive; sensor readings happen in shtc3_read_task
-    while (1) {
-        vTaskDelay(portMAX_DELAY);
+
+    // 2. Probe INA260
+    esp_err_t ret = i2c_master_probe(
+        bus_handle,
+        INA260_I2C_ADDR,
+        -1);
+
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "INA260 not detected: %s",
+                 esp_err_to_name(ret));
+        return;
     }
+
+    ESP_LOGI(TAG, "INA260 detected on I2C bus");
+
+    // 3. Create INA260 device
+    i2c_master_dev_handle_t ina260_handle =
+        ina260_device_create(
+            bus_handle,
+            INA260_I2C_ADDR,
+            INA260_I2C_FREQ);
+
+    if (ina260_handle == NULL) {
+        ESP_LOGE(TAG, "Failed to create INA260 device");
+        return;
+    }
+
+    ESP_LOGI(TAG, "INA260 device created successfully");
+
+    // 4. Read sensor ID
+    uint16_t manufacturer_id = 0;
+    uint16_t die_id = 0;
+
+    ret = ina260_get_id(
+        ina260_handle,
+        &manufacturer_id,
+        &die_id
+    );
+
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to read INA260 ID: %s",
+                 esp_err_to_name(ret));
+        return;
+    }
+
+    // 5. Display sensor ID
+    ESP_LOGI(TAG, "Manufacturer ID: 0x%04X", manufacturer_id);
+    ESP_LOGI(TAG, "Die ID: 0x%04X", die_id);
+
+    if (manufacturer_id == 0x5449 && die_id == 0x2270) {
+        ESP_LOGI(TAG, "INA260 identification successful!");
+    } else {
+        ESP_LOGE(TAG, "Unexpected sensor identification!");
+        return;
+    }
+
+       BaseType_t task_status = xTaskCreate(
+    ina260_read_task,
+    "ina260_read_task",
+    4096,
+    (void *)ina260_handle,
+    5,
+    NULL);
+
+    if (task_status != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create INA260 reading task");
+        return;
+    }
+
+    ESP_LOGI(TAG, "INA260 reading task started successfully");
 }
