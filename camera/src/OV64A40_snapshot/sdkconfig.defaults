@@ -28,8 +28,20 @@ CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER=y
 CONFIG_CAMERA_OV64A40=y
 CONFIG_CAMERA_OV64A40_AUTO_DETECT_MIPI_INTERFACE_SENSOR=y
 
-# No autofocus algorithm for this bring-up.
-CONFIG_ESP_IPA_AF_ALGORITHM=n
+# Autofocus. The VCM is a separate chip (BU64754 at I2C 0x76) from the sensor,
+# so it needs its own driver enabled; CAM_MOTOR_BU64754 selects
+# CAMERA_MOTOR_DEVICE_USED, which is what lets the three symbols below turn on.
+CONFIG_CAM_MOTOR_BU64754=y
+CONFIG_CAM_MOTOR_BU64754_AUTO_DETECT=y
+# These three all default to y once a motor driver exists, and are spelled out
+# so a future default change cannot quietly leave the lens unmoved - which looks
+# like a lens problem, not a config problem. Dropping any one of them gives a
+# different failure: without the IPA algorithm nothing decides where to focus,
+# without the motor controller esp_video has no way to reach the VCM, and
+# without the pipeline control the AF result is computed and then discarded.
+CONFIG_ESP_IPA_AF_ALGORITHM=y
+CONFIG_ESP_VIDEO_ENABLE_CAMERA_MOTOR_CONTROLLER=y
+CONFIG_ESP_VIDEO_ISP_PIPELINE_CONTROL_CAMERA_MOTOR=y
 
 # FAT long filenames on the SD card
 CONFIG_FATFS_LFN_HEAP=y

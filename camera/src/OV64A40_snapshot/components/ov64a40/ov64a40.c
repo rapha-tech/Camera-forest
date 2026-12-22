@@ -5,8 +5,7 @@
  * esp_cam_sensor framework.
  *
  * Structure follows the upstream esp_cam_sensor drivers (e.g. ov5647). The
- * OV64A40-specific register values are the standard Omnivision bring-up values, cross
- * checked against the Linux kernel driver (GPL-2.0) but not copied from it.
+ * OV64A40-specific register values are the standard Omnivision bring-up values.
  */
 #include <string.h>
 #include <inttypes.h>
@@ -36,7 +35,7 @@
 /* The window mode uses Linux's 360 MHz link profile to reduce burst bandwidth. */
 #define OV64A40_WINDOW_MIPI_LINE_RATE 720000000
 
-#define IMX219_LINESYNC_ENABLE    0   /* set 1 to emit line-sync short packets */
+#define OV64A40_LINESYNC_ENABLE    0   /* set 1 to emit line-sync short packets */
 
 static const char *TAG = "ov64a40";
 
@@ -57,8 +56,8 @@ static const esp_cam_sensor_isp_info_t ov64a40_isp_info[] = {
             .pclk = OV64A40_PIXEL_RATE,
             .hts = OV64A40_1920_HTS,
             .vts = 1397, // taken from linux OV64A40 driver
-            .exp_def = IMX219_EXPOSURE_DEFAULT,
-            .gain_def = IMX219_ANA_GAIN_DEFAULT,
+            .exp_def = OV64A40_EXPOSURE_DEFAULT,
+            .gain_def = OV64A40_ANA_GAIN_DEFAULT,
             .tline_ns = OV64A40_1920_TLINE_NS,
             .bayer_type = ESP_CAM_SENSOR_BAYER_BGGR,
         }
@@ -69,20 +68,20 @@ static const esp_cam_sensor_isp_info_t ov64a40_isp_info[] = {
             .pclk = OV64A40_PIXEL_RATE,
             .hts = 5248 * 4,
             .vts = 7072,
-            .exp_def = IMX219_EXPOSURE_DEFAULT,
-            .gain_def = IMX219_ANA_GAIN_DEFAULT,
+            .exp_def = OV64A40_EXPOSURE_DEFAULT,
+            .gain_def = OV64A40_ANA_GAIN_DEFAULT,
             .tline_ns = 69973,
             .bayer_type = ESP_CAM_SENSOR_BAYER_BGGR,
         }
     }
 };
 
-static const esp_cam_sensor_format_t imx219_format_info[] = {
+static const esp_cam_sensor_format_t ov64a40_format_info[] = {
     [OV64A40_FMT_1920x1080] = {
         .name = "MIPI_2lane_24Minput_1920x1080",
         .format = ESP_CAM_SENSOR_PIXFORMAT_RAW10,
         .port = ESP_CAM_SENSOR_MIPI_CSI,
-        .xclk = IMX219_XCLK_FREQ_HZ,
+        .xclk = OV64A40_XCLK_FREQ_HZ,
         .width = 1920,
         .height = 1080,
         .regs = ov64a40_mode_1920x1080_regs,
@@ -92,7 +91,7 @@ static const esp_cam_sensor_format_t imx219_format_info[] = {
         .mipi_info = {
             .mipi_clk = OV64A40_MIPI_CSI_LINE_RATE,
             .lane_num = 2,
-            .line_sync_en = IMX219_LINESYNC_ENABLE,
+            .line_sync_en = OV64A40_LINESYNC_ENABLE,
         },
         .reserved = NULL,
     },
@@ -100,7 +99,7 @@ static const esp_cam_sensor_format_t imx219_format_info[] = {
         .name = "MIPI_2lane_24Minput_1152x992_top_left_window",
         .format = ESP_CAM_SENSOR_PIXFORMAT_RAW10,
         .port = ESP_CAM_SENSOR_MIPI_CSI,
-        .xclk = IMX219_XCLK_FREQ_HZ,
+        .xclk = OV64A40_XCLK_FREQ_HZ,
         .width = WINDOW_WIDTH,
         .height = WINDOW_HEIGHT,
         .regs = ov64a40_mode_1156x992_window_regs,
@@ -110,7 +109,7 @@ static const esp_cam_sensor_format_t imx219_format_info[] = {
         .mipi_info = {
             .mipi_clk = OV64A40_WINDOW_MIPI_LINE_RATE,
             .lane_num = 2,
-            .line_sync_en = IMX219_LINESYNC_ENABLE,
+            .line_sync_en = OV64A40_LINESYNC_ENABLE,
         },
         .reserved = NULL,
     }
@@ -156,14 +155,10 @@ static const uint16_t ov64a40_ana_gain_code_map[] = {
     0x014A, 0x0167, 0x0186, 0x01A8, 0x01CE, 0x01F7,
     0x0225, 0x0257, 0x028F, 0x02CD, 0x0312, 0x035E,
     0x03B3, 0x0412, 0x047C, 0x04F3, 0x0578, 0x060D,
-    0x06B4, 0x0770, 0x0843, 0x092F, 0x0A37, 0x0B5F,
-    0x0CA9, 0x0E1C, 0x0FBB, 0x118C, 0x1394, 0x17FF
+    0x06B4, 0x0770, 0x07ff
 };
 
-/* Index whose code (104) is the nearest entry to the gain this driver has
-   always written at set_format time, so the menu does not change the picture
-   the no-AE path produces. */
-#define IMX219_DEFAULT_GAIN_INDEX 9
+#define OV64A40_DEFAULT_GAIN_INDEX 0
 
 /* ------------------------------------------------------------------ */
 /* Bayer phase                                                         */
@@ -193,7 +188,7 @@ static const esp_cam_sensor_bayer_pattern_t imx219_bayer_by_flip[4] = {
 /*
  * Per-device state.
  *
- * `format` and `isp_info` shadow whichever entry of imx219_format_info[] is in
+ * `format` and `isp_info` shadow whichever entry of ov64a40_format_info[] is in
  * use, and dev->cur_format points at the shadow rather than into the table.
  * That indirection is what lets bayer_type follow the flip bits: the static
  * table is const and shared between every device, while esp_video reads
@@ -210,7 +205,7 @@ typedef struct {
     uint8_t  vflip;             /*!< 0x3820 bit 2 */
     esp_cam_sensor_format_t   format;
     esp_cam_sensor_isp_info_t isp_info;
-} imx219_para_t;
+} ov64a40_para_t;
 
 /* ------------------------------------------------------------------ */
 /* SCCB helpers (16-bit register address, 8-bit value)                 */
@@ -269,7 +264,7 @@ static esp_err_t ov64a40_write_array(esp_sccb_io_handle_t sccb, const ov64a40_re
     esp_err_t ret = ESP_OK;
     int i = 0;
     while (ret == ESP_OK && regs[i].reg != OV64A40_REG_END) {
-        if (regs[i].reg == IMX219_REG_DELAY) {
+        if (regs[i].reg == OV64A40_REG_DELAY) {
             delay_ms(regs[i].val);
         } else {
             ret = ov64a40_write(sccb, regs[i].reg, regs[i].val);
@@ -344,12 +339,12 @@ static esp_err_t imx219_hw_reset(esp_cam_sensor_device_t *dev)
  * and again on VIDIOC_S_SENSOR_FMT - not at STREAMON, and not when a control
  * is set. So the sensor obeys a flip immediately, while the ISP keeps
  * demosaicing on the phase it latched. Set flips before opening the device or
- * before the S_SENSOR_FMT that selects the mode; imx219_set_orientation()
+ * before the S_SENSOR_FMT that selects the mode; ov64a40_set_orientation()
  * warns when it is too late for that.
  */
-static esp_err_t imx219_apply_orientation(esp_cam_sensor_device_t *dev)
+static esp_err_t ov64a40_apply_orientation(esp_cam_sensor_device_t *dev)
 {
-    imx219_para_t *para = (imx219_para_t *)dev->priv;
+    ov64a40_para_t *para = (ov64a40_para_t *)dev->priv;
     if (para == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -366,9 +361,9 @@ static esp_err_t imx219_apply_orientation(esp_cam_sensor_device_t *dev)
     return ESP_OK;
 }
 
-static esp_err_t imx219_set_orientation(esp_cam_sensor_device_t *dev, int hmirror, int vflip)
+static esp_err_t ov64a40_set_orientation(esp_cam_sensor_device_t *dev, int hmirror, int vflip)
 {
-    imx219_para_t *para = (imx219_para_t *)dev->priv;
+    ov64a40_para_t *para = (ov64a40_para_t *)dev->priv;
 
     if (para == NULL) {
         return ESP_ERR_INVALID_STATE;
@@ -380,7 +375,7 @@ static esp_err_t imx219_set_orientation(esp_cam_sensor_device_t *dev, int hmirro
         ESP_LOGW(TAG, "flip changed while streaming: the sensor obeys now, but the ISP keeps "
                  "the Bayer phase it latched - re-set the sensor format to pick it up");
     }
-    return imx219_apply_orientation(dev);
+    return ov64a40_apply_orientation(dev);
 }
 
 /*
@@ -395,19 +390,7 @@ static esp_err_t imx219_set_orientation(esp_cam_sensor_device_t *dev, int hmirro
  */
 static uint32_t ov64a40_exposure_max(esp_cam_sensor_device_t *dev)
 {
-    uint32_t max = OV64A40_EXPOSURE_MAX;
-
-    if (dev->cur_format && dev->cur_format->isp_info) {
-        uint32_t vts = dev->cur_format->isp_info->isp_v1_info.vts;
-
-        if (vts > (OV64A40_EXPOSURE_MARGIN + OV64A40_EXPOSURE_MIN)) {
-            max = vts - OV64A40_EXPOSURE_MARGIN;
-        }
-
-    }
-
-    return max > OV64A40_EXPOSURE_MAX ?
-           OV64A40_EXPOSURE_MAX : max;
+    return OV64A40_EXPOSURE_MAX;
 }
 
 static uint32_t ov64a40_tline_ns(esp_cam_sensor_device_t *dev)
@@ -436,7 +419,7 @@ static esp_err_t ov64a40_set_exposure(esp_cam_sensor_device_t *dev, uint32_t lin
 
     esp_err_t ret = ov64a40_write_array_manual(dev->sccb_handle, OV64A40_REG_MEC_LONG_EXPO, buff, 3);
     if (ret == ESP_OK && dev->priv) {
-        ((imx219_para_t *)dev->priv)->exposure_val = lines;
+        ((ov64a40_para_t *)dev->priv)->exposure_val = lines;
     }
     return ret;
 }
@@ -444,8 +427,8 @@ static esp_err_t ov64a40_set_exposure(esp_cam_sensor_device_t *dev, uint32_t lin
 /* Analog gain: 8-bit code, gain = 256 / (256 - code). */
 static esp_err_t imx219_set_analog_gain(esp_cam_sensor_device_t *dev, uint32_t code)
 {
-    if (code > IMX219_ANA_GAIN_MAX) {
-        code = IMX219_ANA_GAIN_MAX;
+    if (code > OV64A40_ANA_GAIN_MAX) {
+        code = OV64A40_ANA_GAIN_MAX;
     }
     return ov64a40_write(dev->sccb_handle, IMX219_REG_ANALOG_GAIN, (uint8_t)code);
 }
@@ -467,9 +450,9 @@ static esp_err_t ov64a40_set_gain_index(esp_cam_sensor_device_t *dev, uint32_t i
         gain = OV64A40_ANA_GAIN_MAX;
     }
     
-    esp_err_t ret = ov64a40_write16(dev->sccb_handle, OV64A40_REG_MEC_LONG_GAIN, gain);
+    esp_err_t ret = ov64a40_write16(dev->sccb_handle, OV64A40_REG_MEC_LONG_GAIN, gain << 1);
     if (ret == ESP_OK && dev->priv) {
-        ((imx219_para_t *)dev->priv)->gain_index = index;
+        ((ov64a40_para_t *)dev->priv)->gain_index = index;
     }
     return ret;
 }
@@ -488,34 +471,34 @@ static esp_err_t imx219_set_digital_gain(esp_cam_sensor_device_t *dev, uint32_t 
 
 static esp_err_t ov64a40_set_readout_window(esp_cam_sensor_device_t *dev, uint16_t n_window)
 {
-    uint32_t x_increment = n_window % 8;
+    uint32_t x_increment = 7 - n_window % 8;
     uint32_t y_increment = n_window / 8;
 
     uint32_t x = x_increment * WINDOW_WIDTH;
     uint32_t y = y_increment * WINDOW_HEIGHT;
 
-    esp_err_t ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL2, OV64A40_HI(y));
+    esp_err_t ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_Y_ADD_STA_H, OV64A40_HI(y));
     ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set window y high failed");
-    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL3, OV64A40_LO(y));
+    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_Y_ADD_STA_L, OV64A40_LO(y));
     ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set window y low failed");
 
-    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL6,
+    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_Y_ADD_END_H,
                         OV64A40_HI(WINDOW_WIDTH + 16 * 2 + y - 1));
     ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set window end high failed");
-    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL7,
+    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_Y_ADD_END_L,
                         OV64A40_LO(WINDOW_WIDTH + 16 * 2 + y - 1));
     ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set window end low failed");
 
     /* ISP windowing offsets */
-    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL10, OV64A40_HI(x + 17));
+    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_X_OFFSET_H, OV64A40_HI(x + 17));
     ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set window x high failed");
-    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL11, OV64A40_LO(x + 17));
+    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_X_OFFSET_L, OV64A40_LO(x + 17));
     ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set window x low failed");
 
     // don't change those
-    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL12, OV64A40_HI(16));
+    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_Y_OFFSET_H, OV64A40_HI(16));
     ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set window offset high failed");
-    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_TIMING_CTRL13, OV64A40_LO(16));
+    ret = ov64a40_write(dev->sccb_handle, OV64A40_REG_Y_OFFSET_L, OV64A40_LO(16));
     ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set window offset low failed");
 
     return ret;
@@ -529,14 +512,13 @@ static esp_err_t ov64a40_set_test_pattern(esp_cam_sensor_device_t *dev, int valu
             return ov64a40_write(dev->sccb_handle, OV64A40_REG_TEST_PATTERN, OV64A40_TEST_PATTERN_DISABLED);
         case 1: // set test pattern
             return ov64a40_write(dev->sccb_handle, OV64A40_REG_TEST_PATTERN, OV64A40_TEST_PATTERN_TYPE1);
-        default:
+        default: // set readout window
             return ov64a40_set_readout_window(dev, value - 2);
     }
     return ESP_OK;
-    
 }
 
-static esp_err_t imx219_query_para_desc(esp_cam_sensor_device_t *dev, esp_cam_sensor_param_desc_t *qdesc)
+static esp_err_t ov64a40_query_para_desc(esp_cam_sensor_device_t *dev, esp_cam_sensor_param_desc_t *qdesc)
 {
     esp_err_t ret = ESP_OK;
     switch (qdesc->id) {
@@ -550,12 +532,12 @@ static esp_err_t imx219_query_para_desc(esp_cam_sensor_device_t *dev, esp_cam_se
         break;
     case ESP_CAM_SENSOR_EXPOSURE_VAL:
         qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_NUMBER;
-        qdesc->number.minimum = IMX219_EXPOSURE_MIN;
+        qdesc->number.minimum = OV64A40_EXPOSURE_MIN;
         /* Report what set_exposure will actually accept, so the AE's model of
            the control matches the sensor's behaviour. */
         qdesc->number.maximum = ov64a40_exposure_max(dev);
         qdesc->number.step = 1;
-        qdesc->default_value = IMX219_EXPOSURE_DEFAULT;
+        qdesc->default_value = OV64A40_EXPOSURE_DEFAULT;
         break;
     case ESP_CAM_SENSOR_GAIN:
         /* Menu control: elements are total gain in milli-units, and the value
@@ -563,14 +545,14 @@ static esp_err_t imx219_query_para_desc(esp_cam_sensor_device_t *dev, esp_cam_se
         qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_ENUMERATION;
         qdesc->enumeration.count = ARRAY_SIZE(imx219_total_gain_val_map);
         qdesc->enumeration.elements = imx219_total_gain_val_map;
-        qdesc->default_value = IMX219_DEFAULT_GAIN_INDEX;
+        qdesc->default_value = OV64A40_DEFAULT_GAIN_INDEX;
         break;
     case ESP_CAM_SENSOR_ANGAIN:
         qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_NUMBER;
-        qdesc->number.minimum = IMX219_ANA_GAIN_MIN;
-        qdesc->number.maximum = IMX219_ANA_GAIN_MAX;
+        qdesc->number.minimum = OV64A40_ANA_GAIN_MIN;
+        qdesc->number.maximum = OV64A40_ANA_GAIN_MAX;
         qdesc->number.step = 1;
-        qdesc->default_value = IMX219_ANA_GAIN_DEFAULT;
+        qdesc->default_value = OV64A40_ANA_GAIN_DEFAULT;
         break;
     case ESP_CAM_SENSOR_DGAIN:
         qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_NUMBER;
@@ -587,9 +569,9 @@ static esp_err_t imx219_query_para_desc(esp_cam_sensor_device_t *dev, esp_cam_se
     return ret;
 }
 
-static esp_err_t imx219_get_para_value(esp_cam_sensor_device_t *dev, uint32_t id, void *arg, size_t size)
+static esp_err_t ov64a40_get_para_value(esp_cam_sensor_device_t *dev, uint32_t id, void *arg, size_t size)
 {
-    imx219_para_t *para = (imx219_para_t *)dev->priv;
+    ov64a40_para_t *para = (ov64a40_para_t *)dev->priv;
 
     if (para == NULL || arg == NULL || size < sizeof(uint32_t)) {
         return ESP_ERR_INVALID_ARG;
@@ -614,7 +596,7 @@ static esp_err_t imx219_get_para_value(esp_cam_sensor_device_t *dev, uint32_t id
     return ESP_OK;
 }
 
-static esp_err_t imx219_set_para_value(esp_cam_sensor_device_t *dev, uint32_t id, const void *arg, size_t size)
+static esp_err_t ov64a40_set_para_value(esp_cam_sensor_device_t *dev, uint32_t id, const void *arg, size_t size)
 {
     esp_err_t ret = ESP_OK;
 
@@ -625,13 +607,13 @@ static esp_err_t imx219_set_para_value(esp_cam_sensor_device_t *dev, uint32_t id
     ESP_LOGI(TAG, "set para value id: %d", id);
     switch(id){
     case ESP_CAM_SENSOR_VFLIP: {
-        const imx219_para_t *para = (const imx219_para_t *)dev->priv;
-        ret = imx219_set_orientation(dev, para ? para->hmirror : 0, *(const int *)arg);
+        const ov64a40_para_t *para = (const ov64a40_para_t *)dev->priv;
+        ret = ov64a40_set_orientation(dev, para ? para->hmirror : 0, *(const int *)arg);
         break;
     }
     case ESP_CAM_SENSOR_HMIRROR: {
-        const imx219_para_t *para = (const imx219_para_t *)dev->priv;
-        ret = imx219_set_orientation(dev, *(const int *)arg, para ? para->vflip : 0);
+        const ov64a40_para_t *para = (const ov64a40_para_t *)dev->priv;
+        ret = ov64a40_set_orientation(dev, *(const int *)arg, para ? para->vflip : 0);
         break;
     }
     case ESP_CAM_SENSOR_EXPOSURE_VAL:
@@ -679,16 +661,16 @@ static esp_err_t imx219_set_para_value(esp_cam_sensor_device_t *dev, uint32_t id
     return ret;
 }
 
-static esp_err_t imx219_query_support_formats(esp_cam_sensor_device_t *dev, esp_cam_sensor_format_array_t *formats)
+static esp_err_t ov64a40_query_support_formats(esp_cam_sensor_device_t *dev, esp_cam_sensor_format_array_t *formats)
 {
     ESP_CAM_SENSOR_NULL_POINTER_CHECK(TAG, dev);
     ESP_CAM_SENSOR_NULL_POINTER_CHECK(TAG, formats);
-    formats->count = ARRAY_SIZE(imx219_format_info);
-    formats->format_array = &imx219_format_info[0];
+    formats->count = ARRAY_SIZE(ov64a40_format_info);
+    formats->format_array = &ov64a40_format_info[0];
     return ESP_OK;
 }
 
-static esp_err_t imx219_query_support_capability(esp_cam_sensor_device_t *dev, esp_cam_sensor_capability_t *caps)
+static esp_err_t ov64a40_query_support_capability(esp_cam_sensor_device_t *dev, esp_cam_sensor_capability_t *caps)
 {
     ESP_CAM_SENSOR_NULL_POINTER_CHECK(TAG, dev);
     ESP_CAM_SENSOR_NULL_POINTER_CHECK(TAG, caps);
@@ -698,7 +680,7 @@ static esp_err_t imx219_query_support_capability(esp_cam_sensor_device_t *dev, e
 
 /*
  * Point dev->cur_format at the per-device shadow of `format` rather than into
- * imx219_format_info[], so that imx219_apply_orientation() has a bayer_type it
+ * ov64a40_format_info[], so that ov64a40_apply_orientation() has a bayer_type it
  * is allowed to write. Callers hold this pointer indefinitely - esp_video
  * caches it in its own device state - so the shadow has to outlive them, which
  * it does by sitting in the device's own allocation.
@@ -709,7 +691,7 @@ static esp_err_t imx219_query_support_capability(esp_cam_sensor_device_t *dev, e
  */
 static esp_err_t ov64a40_select_format(esp_cam_sensor_device_t *dev, const esp_cam_sensor_format_t *format)
 {
-    imx219_para_t *para = (imx219_para_t *)dev->priv;
+    ov64a40_para_t *para = (ov64a40_para_t *)dev->priv;
 
     if (para == NULL) {
         dev->cur_format = format;
@@ -739,13 +721,13 @@ static esp_err_t ov64a40_select_format(esp_cam_sensor_device_t *dev, const esp_c
     return ESP_OK;
 }
 
-static esp_err_t imx219_set_format(esp_cam_sensor_device_t *dev, const esp_cam_sensor_format_t *format)
+static esp_err_t ov64a40_set_format(esp_cam_sensor_device_t *dev, const esp_cam_sensor_format_t *format)
 {
     ESP_CAM_SENSOR_NULL_POINTER_CHECK(TAG, dev);
     esp_err_t ret = ESP_OK;
 
     if (format == NULL) {
-        format = &imx219_format_info[OV64A40_DEFAULT_FORMAT_INDEX];
+        format = &ov64a40_format_info[OV64A40_DEFAULT_FORMAT_INDEX];
     }
     const bool top_left_window = format->regs == ov64a40_mode_1156x992_window_regs;
 
@@ -787,18 +769,18 @@ static esp_err_t imx219_set_format(esp_cam_sensor_device_t *dev, const esp_cam_s
      * register, and after the shadow is rebuilt, because rebuilding it from the
      * const table puts bayer_type back to the unflipped phase.
      */
-    ret = imx219_apply_orientation(dev);
+    ret = ov64a40_apply_orientation(dev);
     ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "apply orientation failed");
 
     /* Sensible default exposure so the first frames are not black. */
-    ov64a40_set_exposure(dev, IMX219_EXPOSURE_DEFAULT);
-    ov64a40_set_gain_index(dev, IMX219_DEFAULT_GAIN_INDEX);
+    ov64a40_set_exposure(dev, OV64A40_EXPOSURE_DEFAULT);
+    ov64a40_set_gain_index(dev, OV64A40_DEFAULT_GAIN_INDEX);
 
     ESP_LOGI(TAG, "set format: %s", format->name);
     return ret;
 }
 
-static esp_err_t imx219_get_format(esp_cam_sensor_device_t *dev, esp_cam_sensor_format_t *format)
+static esp_err_t ov64a40_get_format(esp_cam_sensor_device_t *dev, esp_cam_sensor_format_t *format)
 {
     ESP_CAM_SENSOR_NULL_POINTER_CHECK(TAG, dev);
     ESP_CAM_SENSOR_NULL_POINTER_CHECK(TAG, format);
@@ -809,7 +791,7 @@ static esp_err_t imx219_get_format(esp_cam_sensor_device_t *dev, esp_cam_sensor_
     return ESP_OK;
 }
 
-static esp_err_t imx219_priv_ioctl(esp_cam_sensor_device_t *dev, uint32_t cmd, void *arg)
+static esp_err_t ov64a40_priv_ioctl(esp_cam_sensor_device_t *dev, uint32_t cmd, void *arg)
 {
     ESP_CAM_SENSOR_NULL_POINTER_CHECK(TAG, dev);
     esp_err_t ret = ESP_OK;
@@ -890,25 +872,25 @@ static esp_err_t imx219_power_off(esp_cam_sensor_device_t *dev)
     return ESP_OK;
 }
 
-static esp_err_t imx219_delete(esp_cam_sensor_device_t *dev)
+static esp_err_t ov64a40_delete(esp_cam_sensor_device_t *dev)
 {
-    ESP_LOGD(TAG, "del imx219 (%p)", dev);
+    ESP_LOGD(TAG, "del ov64a40 (%p)", dev);
     if (dev) {
         free(dev);
     }
     return ESP_OK;
 }
 
-static const esp_cam_sensor_ops_t imx219_ops = {
-    .query_para_desc = imx219_query_para_desc,
-    .get_para_value = imx219_get_para_value,
-    .set_para_value = imx219_set_para_value,
-    .query_support_formats = imx219_query_support_formats,
-    .query_support_capability = imx219_query_support_capability,
-    .set_format = imx219_set_format,
-    .get_format = imx219_get_format,
-    .priv_ioctl = imx219_priv_ioctl,
-    .del = imx219_delete,
+static const esp_cam_sensor_ops_t ov64a40_ops = {
+    .query_para_desc = ov64a40_query_para_desc,
+    .get_para_value = ov64a40_get_para_value,
+    .set_para_value = ov64a40_set_para_value,
+    .query_support_formats = ov64a40_query_support_formats,
+    .query_support_capability = ov64a40_query_support_capability,
+    .set_format = ov64a40_set_format,
+    .get_format = ov64a40_get_format,
+    .priv_ioctl = ov64a40_priv_ioctl,
+    .del = ov64a40_delete,
 };
 
 esp_cam_sensor_device_t *ov64a40_detect(esp_cam_sensor_config_t *config)
@@ -919,7 +901,7 @@ esp_cam_sensor_device_t *ov64a40_detect(esp_cam_sensor_config_t *config)
         return NULL;
     }
 
-    esp_cam_sensor_device_t *dev = calloc(1, sizeof(esp_cam_sensor_device_t) + sizeof(imx219_para_t));
+    esp_cam_sensor_device_t *dev = calloc(1, sizeof(esp_cam_sensor_device_t) + sizeof(ov64a40_para_t));
     if (dev == NULL) {
         ESP_LOGE(TAG, "no memory for camera device");
         return NULL;
@@ -932,10 +914,10 @@ esp_cam_sensor_device_t *ov64a40_detect(esp_cam_sensor_config_t *config)
     dev->reset_pin = config->reset_pin;
     dev->pwdn_pin = config->pwdn_pin;
     dev->sensor_port = config->sensor_port;
-    dev->ops = &imx219_ops;
+    dev->ops = &ov64a40_ops;
     /* Shadow the default mode straight away: esp_video reads bayer_type out of
        cur_format at device open, which can happen without a set_format call. */
-    ov64a40_select_format(dev, &imx219_format_info[OV64A40_DEFAULT_FORMAT_INDEX]);
+    ov64a40_select_format(dev, &ov64a40_format_info[OV64A40_DEFAULT_FORMAT_INDEX]);
 
     ESP_LOGI(TAG, "format selected");
 

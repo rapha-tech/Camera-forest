@@ -29,7 +29,7 @@ PREVIEW_HEIGHT = round(TILE_HEIGHT * PREVIEW_SCALE)
 
 
 def window_cell(number):
-    return WINDOWS_ACROSS - 1 - number % WINDOWS_ACROSS, number // WINDOWS_ACROSS
+    return number % WINDOWS_ACROSS, number // WINDOWS_ACROSS
 
 
 class MosaicCapture:
